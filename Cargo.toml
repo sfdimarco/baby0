@@ -1,0 +1,18 @@
+[package]
+name = "baby0"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "baby0"
+path = "src/main.rs"
+
+[dependencies]
+macroquad = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+rodio = { version = "0.17", default-features = false }
+rand = "0.8"
+
+[profile.release]
+opt-level = 2

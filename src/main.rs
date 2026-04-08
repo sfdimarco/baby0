@@ -1,0 +1,1609 @@
+use macroquad::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
+use std::f32::consts::TAU;
+use std::fs;
+use std::time::{SystemTime, UNIX_EPOCH};
+use rodio::Source;
+
+// ============================================================================
+// CORE TYPES
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+enum Quadrant {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl Quadrant {
+    fn color(&self) -> (f32, f32, f32) {
+        match self {
+            Quadrant::TopLeft => (1.0, 0.0, 0.0),      // Red
+            Quadrant::TopRight => (0.0, 0.0, 1.0),     // Blue
+            Quadrant::BottomLeft => (1.0, 0.9, 0.2),   // Yellow
+            Quadrant::BottomRight => (0.0, 1.0, 0.0),  // Green
+        }
+    }
+
+    fn label(&self) -> &str {
+        match self {
+            Quadrant::TopLeft => "TL",
+            Quadrant::TopRight => "TR",
+            Quadrant::BottomLeft => "BL",
+            Quadrant::BottomRight => "BR",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+enum LoopFamily {
+    YLoop,
+    XLoop,
+    DiagLoop,
+    ZLoop,
+    GateOn,
+    GateOff,
+}
+
+impl LoopFamily {
+    fn color(&self) -> (f32, f32, f32) {
+        match self {
+            LoopFamily::GateOff => (0.4, 0.4, 0.4),
+            LoopFamily::YLoop => (1.0, 0.9, 0.2),
+            LoopFamily::XLoop => (1.0, 0.5, 0.1),
+            LoopFamily::DiagLoop => (1.0, 0.2, 0.8),
+            LoopFamily::ZLoop => (0.0, 1.0, 1.0),
+            LoopFamily::GateOn => (1.0, 1.0, 1.0),
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            LoopFamily::YLoop => "Y",
+            LoopFamily::XLoop => "X",
+            LoopFamily::DiagLoop => "Diag",
+            LoopFamily::ZLoop => "Z",
+            LoopFamily::GateOn => "Gate",
+            LoopFamily::GateOff => "null",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Pattern {
+    path: Vec<Quadrant>,
+    confidence: f32,
+    ts: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct LibraryEntry {
+    path: Vec<Quadrant>,
+    confidence: f32,
+    loop_family: LoopFamily,
+    code_hint: String,
+    visit_count: u32,
+    generation: u32,
+    bloom_alpha: f32,
+    bloom_radius: f32,
+    is_fossil: bool,
+    ts: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct BabyBrain {
+    pattern_cache: Vec<Pattern>,
+    library: Vec<LibraryEntry>,
+    focus_path: Vec<Quadrant>,
+    frustration: f32,
+    energy: f32,
+    uptime: f64,
+    generation: u32,
+    child_name: Option<String>,
+    last_pattern_ts: u64,
+    burst_alpha: f32,
+    visual_reward: f32,
+}
+
+impl BabyBrain {
+    fn new() -> Self {
+        BabyBrain {
+            pattern_cache: Vec::new(),
+            library: Vec::new(),
+            focus_path: Vec::new(),
+            frustration: 0.0,
+            energy: 0.5,
+            uptime: 0.0,
+            generation: 0,
+            child_name: None,
+            last_pattern_ts: 0,
+            burst_alpha: 0.0,
+            visual_reward: 0.0,
+        }
+    }
+}
+
+// ============================================================================
+// GEOI — Baby0's Eyes (Session B)
+// ============================================================================
+
+#[derive(Debug, serde::Deserialize)]
+struct GeoBrainHotPath {
+    path: Vec<String>,
+    energy: f32,
+    family: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct GeoBrainGeoi {
+    source: String,
+    dominant_family: String,
+    emotional_valence: String,
+    hot_paths: Vec<GeoBrainHotPath>,
+}
+
+fn parse_quadrant_str(s: &str) -> Option<Quadrant> {
+    match s {
+        "TL" => Some(Quadrant::TopLeft),
+        "TR" => Some(Quadrant::TopRight),
+        "BL" => Some(Quadrant::BottomLeft),
+        "BR" => Some(Quadrant::BottomRight),
+        _ => None,
+    }
+}
+
+fn family_color_from_str(name: &str) -> (f32, f32, f32) {
+    match name {
+        "YLoop" => (1.0, 0.9, 0.2),
+        "XLoop" => (1.0, 0.5, 0.1),
+        "DiagLoop" => (1.0, 0.2, 0.8),
+        "ZLoop" => (0.0, 1.0, 1.0),
+        "GateOn" => (1.0, 1.0, 1.0),
+        _ => (0.4, 0.4, 0.4),
+    }
+}
+
+fn load_most_recent_geoi() -> Option<GeoBrainGeoi> {
+    let search_dirs = ["src/geoai/geoi", "geoi", "."];
+    let mut candidates: Vec<(std::path::PathBuf, std::time::SystemTime)> = Vec::new();
+
+    for dir in &search_dirs {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("geoi") {
+                    if let Ok(meta) = entry.metadata() {
+                        if let Ok(modified) = meta.modified() {
+                            candidates.push((path, modified));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| b.1.cmp(&a.1));
+
+    if let Some((path, _)) = candidates.first() {
+        if let Ok(content) = fs::read_to_string(path) {
+            match serde_json::from_str::<GeoBrainGeoi>(&content) {
+                Ok(geoi) => {
+                    println!("GEOI loaded: {} ({} hot paths, {})", geoi.source, geoi.hot_paths.len(), geoi.emotional_valence);
+                    return Some(geoi);
+                }
+                Err(e) => {
+                    println!("GEOI parse error: {}", e);
+                }
+            }
+        }
+    }
+    println!("No .geoi files found. Run geoi_preprocessor.py first.");
+    None
+}
+
+// ============================================================================
+// LOOP FAMILY DETECTION
+// ============================================================================
+
+fn infer_loop_family(path: &[Quadrant]) -> LoopFamily {
+    if path.is_empty() {
+        return LoopFamily::GateOff;
+    }
+
+    let mut unique = std::collections::HashSet::new();
+    for &q in path {
+        unique.insert(q);
+    }
+
+    let count = unique.len();
+
+    match count {
+        0 => LoopFamily::GateOff,
+        1 => LoopFamily::YLoop,
+        2 => {
+            let v: Vec<_> = unique.iter().copied().collect();
+            if is_adjacent(v[0], v[1]) {
+                LoopFamily::XLoop
+            } else {
+                LoopFamily::DiagLoop
+            }
+        }
+        3 => LoopFamily::ZLoop,
+        4 => LoopFamily::GateOn,
+        _ => LoopFamily::GateOn,
+    }
+}
+
+fn is_adjacent(a: Quadrant, b: Quadrant) -> bool {
+    use Quadrant::*;
+    matches!(
+        (a, b),
+        (TopLeft, TopRight)
+            | (TopRight, TopLeft)
+            | (TopRight, BottomRight)
+            | (BottomRight, TopRight)
+            | (BottomRight, BottomLeft)
+            | (BottomLeft, BottomRight)
+            | (BottomLeft, TopLeft)
+            | (TopLeft, BottomLeft)
+    )
+}
+
+fn code_hint(lf: &LoopFamily) -> String {
+    match lf {
+        LoopFamily::GateOff => "// null".to_string(),
+        LoopFamily::YLoop => "let x = value;".to_string(),
+        LoopFamily::XLoop => "if x { } else { }".to_string(),
+        LoopFamily::DiagLoop => "fn recurse(n) { recurse(n-1) }".to_string(),
+        LoopFamily::ZLoop => "for i in 0..n { }".to_string(),
+        LoopFamily::GateOn => "fn name() { }".to_string(),
+    }
+}
+
+// ============================================================================
+// COLOR HELPERS
+// ============================================================================
+
+fn confidence_to_color(conf: f32) -> (f32, f32, f32) {
+    if conf < 0.5 {
+        (0.4, 0.4, 0.4)
+    } else if conf < 0.7 {
+        (1.0, 0.5, 0.1)
+    } else if conf < 0.9 {
+        (1.0, 0.3, 0.6)
+    } else {
+        (0.0, 1.0, 1.0)
+    }
+}
+
+fn confidence_to_alpha(conf: f32) -> f32 {
+    if conf < 0.5 {
+        0.6
+    } else if conf < 0.7 {
+        0.7
+    } else if conf < 0.9 {
+        0.8
+    } else {
+        1.0
+    }
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
+    let c = v * s;
+    let h = h / 60.0;
+    let x = c * (1.0 - ((h % 2.0) - 1.0).abs());
+    let (r1, g1, b1) = if h < 1.0 {
+        (c, x, 0.0)
+    } else if h < 2.0 {
+        (x, c, 0.0)
+    } else if h < 3.0 {
+        (0.0, c, x)
+    } else if h < 4.0 {
+        (0.0, x, c)
+    } else if h < 5.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    let m = v - c;
+    (r1 + m, g1 + m, b1 + m)
+}
+
+// ============================================================================
+// NOISE FIELD (VISUAL CORTEX)
+// ============================================================================
+
+fn noise_value(x: f32, y: f32, t: f64) -> f32 {
+    let t = t as f32;
+    let v1 = ((x * 3.7 + t * 0.3).sin() * (y * 2.1 - t * 0.2).cos()).abs();
+    let v2 = ((x * 1.3 - t * 0.15).cos() * (y * 4.2 + t * 0.25).sin()).abs();
+    let v3 = ((x * 2.1 + y * 1.8 + t * 0.1).sin()).abs();
+    (v1 * 0.5 + v2 * 0.3 + v3 * 0.2).min(1.0)
+}
+
+fn compute_noise_grid(grid: &mut Vec<Vec<f32>>, canvas_size: f32, t: f64) {
+    let cell_size = canvas_size / 8.0;
+    for i in 0..8 {
+        for j in 0..8 {
+            let cx = i as f32 * cell_size + cell_size / 2.0;
+            let cy = j as f32 * cell_size + cell_size / 2.0;
+            grid[i][j] = noise_value(cx / 100.0, cy / 100.0, t);
+        }
+    }
+}
+
+fn visual_reward_delta(prev_grid: &Vec<Vec<f32>>, curr_grid: &Vec<Vec<f32>>) -> f32 {
+    let mut delta = 0.0;
+    for i in 0..8 {
+        for j in 0..8 {
+            delta += (curr_grid[i][j] - prev_grid[i][j]).abs();
+        }
+    }
+    (delta / 64.0).min(1.0)
+}
+
+// ============================================================================
+// BRAIN LOGIC
+// ============================================================================
+
+fn current_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn inject_path(brain: &mut BabyBrain, path: &[Quadrant]) {
+    if path.is_empty() {
+        return;
+    }
+
+    let pattern = Pattern {
+        path: path.to_vec(),
+        confidence: 0.95,
+        ts: current_timestamp(),
+    };
+
+    brain.pattern_cache.push(pattern.clone());
+
+    if pattern.confidence >= 0.9 {
+        let lf = infer_loop_family(path);
+        let hint = code_hint(&lf);
+        let entry = LibraryEntry {
+            path: path.to_vec(),
+            confidence: pattern.confidence,
+            loop_family: lf,
+            code_hint: hint,
+            visit_count: 1,
+            generation: brain.generation,
+            bloom_alpha: 1.0,
+            bloom_radius: 0.0,
+            is_fossil: false,
+            ts: current_timestamp(),
+        };
+        brain.library.push(entry);
+        brain.last_pattern_ts = current_timestamp();
+        brain.burst_alpha = 1.0;
+    }
+
+    brain.focus_path = path.to_vec();
+}
+
+fn cognitive_tick(brain: &mut BabyBrain, wild_mode: bool) {
+    if brain.energy < 0.05 {
+        return;
+    }
+
+    let num_quads = if wild_mode {
+        (rand::gen_range(0.0f32, 1.0f32) * 4.0 + 1.0) as usize
+    } else {
+        (rand::gen_range(0.0f32, 1.0f32) * 2.0 + 1.0) as usize
+    };
+
+    let mut new_path = if brain.focus_path.is_empty() || rand::gen_range(0.0f32, 1.0f32) < 0.3 {
+        vec![random_quadrant()]
+    } else {
+        brain.focus_path.clone()
+    };
+
+    for _ in 0..num_quads {
+        let bias = if rand::gen_range(0.0f32, 1.0f32) < 0.4 && !brain.focus_path.is_empty() {
+            let last = *brain.focus_path.last().unwrap();
+            maybe_continue(last)
+        } else {
+            random_quadrant()
+        };
+        new_path.push(bias);
+    }
+
+    let confidence = (0.3 + rand::gen_range(0.0f32, 1.0f32) * 0.5).min(0.9_f32);
+    let pattern = Pattern {
+        path: new_path.clone(),
+        confidence,
+        ts: current_timestamp(),
+    };
+
+    brain.pattern_cache.push(pattern);
+    brain.focus_path = new_path;
+
+    if confidence >= 0.9 {
+        let lf = infer_loop_family(&brain.focus_path);
+        let hint = code_hint(&lf);
+        let entry = LibraryEntry {
+            path: brain.focus_path.clone(),
+            confidence,
+            loop_family: lf,
+            code_hint: hint,
+            visit_count: 1,
+            generation: brain.generation,
+            bloom_alpha: 1.0,
+            bloom_radius: 0.0,
+            is_fossil: false,
+            ts: current_timestamp(),
+        };
+        brain.library.push(entry);
+        brain.last_pattern_ts = current_timestamp();
+        brain.burst_alpha = 1.0;
+    }
+
+    brain.energy = (brain.energy - 0.02).max(0.0);
+    brain.frustration = (brain.frustration - 0.01).max(0.0);
+}
+
+fn random_quadrant() -> Quadrant {
+    use Quadrant::*;
+    match rand::gen_range(0u32, 4u32) {
+        0 => TopLeft,
+        1 => TopRight,
+        2 => BottomLeft,
+        _ => BottomRight,
+    }
+}
+
+fn maybe_continue(q: Quadrant) -> Quadrant {
+    if rand::gen_range(0.0f32, 1.0f32) < 0.6 {
+        q
+    } else {
+        random_quadrant()
+    }
+}
+
+fn check_generation_event(brain: &mut BabyBrain) -> bool {
+    if brain.library.len() >= 10 {
+        // Find dominant loop family
+        let mut counts = std::collections::HashMap::new();
+        for entry in &brain.library {
+            *counts.entry(entry.loop_family).or_insert(0) += 1;
+        }
+
+        let dominant = counts
+            .iter()
+            .max_by_key(|&(_, count)| count)
+            .map(|(&fam, _)| fam)
+            .unwrap_or(LoopFamily::GateOn);
+
+        let child_name = match dominant {
+            LoopFamily::YLoop => "Yara".to_string(),
+            LoopFamily::XLoop => "Xavi".to_string(),
+            LoopFamily::DiagLoop => "Diago".to_string(),
+            LoopFamily::ZLoop => "Zola".to_string(),
+            LoopFamily::GateOn => "Gato".to_string(),
+            LoopFamily::GateOff => "Nova".to_string(),
+        };
+
+        // Mark as fossils and reduce confidence
+        for entry in &mut brain.library {
+            entry.is_fossil = true;
+            entry.confidence *= 0.5;
+        }
+
+        // Restore highest confidence to original
+        if let Some(max_idx) = brain
+            .library
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.confidence.partial_cmp(&b.1.confidence).unwrap())
+            .map(|(i, _)| i)
+        {
+            brain.library[max_idx].confidence = 0.95;
+        }
+
+        brain.generation += 1;
+        brain.child_name = Some(child_name.clone());
+
+        println!(
+            "🧬 GENERATION {} BORN: {}",
+            brain.generation, child_name
+        );
+
+        true
+    } else {
+        false
+    }
+}
+
+fn save_brain(brain: &BabyBrain, path: &str) {
+    if let Ok(json) = serde_json::to_string_pretty(brain) {
+        let _ = fs::write(path, json);
+    }
+}
+
+fn load_brain(path: &str) -> Option<BabyBrain> {
+    if let Ok(data) = fs::read_to_string(path) {
+        serde_json::from_str(&data).ok()
+    } else {
+        None
+    }
+}
+
+// ============================================================================
+// DRAWING
+// ============================================================================
+
+fn draw_quadtree(brain: &BabyBrain, base_x: f32, base_y: f32, size: f32) {
+    // Draw noise field background
+    let mut noise_grid = vec![vec![0.0; 8]; 8];
+    compute_noise_grid(&mut noise_grid, size, get_time());
+
+    let cell_size = size / 8.0;
+    for i in 0..8 {
+        for j in 0..8 {
+            let nval = noise_grid[i][j];
+            let hue = nval * 360.0;
+            let (r, g, b) = hsv_to_rgb(hue, 0.6, 0.15);
+            let x = base_x + i as f32 * cell_size;
+            let y = base_y + j as f32 * cell_size;
+            draw_rectangle(x, y, cell_size, cell_size, Color::new(r, g, b, 0.3));
+        }
+    }
+
+    // Recursive quadtree drawing
+    draw_quad_recursive(brain, base_x, base_y, size, 0, 5);
+}
+
+fn draw_quad_recursive(
+    brain: &BabyBrain,
+    x: f32,
+    y: f32,
+    size: f32,
+    depth: usize,
+    max_depth: usize,
+) {
+    if depth > max_depth || size < 2.0 {
+        return;
+    }
+
+    let color = if depth == 0 {
+        Color::new(0.2, 0.2, 0.2, 0.8)
+    } else {
+        Color::new(0.3, 0.3, 0.3, 0.6)
+    };
+
+    draw_rectangle_lines(x, y, size, size, 1.0, color);
+
+    if depth < max_depth {
+        let half = size / 2.0;
+
+        draw_quad_recursive(brain, x, y, half, depth + 1, max_depth);
+        draw_quad_recursive(brain, x + half, y, half, depth + 1, max_depth);
+        draw_quad_recursive(brain, x, y + half, half, depth + 1, max_depth);
+        draw_quad_recursive(brain, x + half, y + half, half, depth + 1, max_depth);
+    }
+}
+
+fn quadrant_to_pos(q: Quadrant, base_x: f32, base_y: f32, size: f32) -> (f32, f32) {
+    let half = size / 2.0;
+    match q {
+        Quadrant::TopLeft => (base_x + half / 2.0, base_y + half / 2.0),
+        Quadrant::TopRight => (base_x + size - half / 2.0, base_y + half / 2.0),
+        Quadrant::BottomLeft => (base_x + half / 2.0, base_y + size - half / 2.0),
+        Quadrant::BottomRight => (base_x + size - half / 2.0, base_y + size - half / 2.0),
+    }
+}
+
+fn path_to_pos(path: &[Quadrant], base_x: f32, base_y: f32, size: f32) -> (f32, f32) {
+    if path.is_empty() {
+        return (base_x + size / 2.0, base_y + size / 2.0);
+    }
+
+    let mut x = base_x;
+    let mut y = base_y;
+    let mut s = size;
+
+    for &q in path {
+        let half = s / 2.0;
+        match q {
+            Quadrant::TopLeft => {
+                x += 0.0;
+                y += 0.0;
+            }
+            Quadrant::TopRight => {
+                x += half;
+                y += 0.0;
+            }
+            Quadrant::BottomLeft => {
+                x += 0.0;
+                y += half;
+            }
+            Quadrant::BottomRight => {
+                x += half;
+                y += half;
+            }
+        }
+        s = half;
+    }
+
+    (x + s / 2.0, y + s / 2.0)
+}
+
+fn draw_pattern_cache(brain: &BabyBrain, base_x: f32, base_y: f32, size: f32) {
+    for pattern in &brain.pattern_cache {
+        if pattern.path.is_empty() {
+            continue;
+        }
+        let (px, py) = path_to_pos(&pattern.path, base_x, base_y, size);
+        let (r, g, b) = confidence_to_color(pattern.confidence);
+        let a = confidence_to_alpha(pattern.confidence);
+        draw_circle(px, py, 2.0, Color::new(r, g, b, a));
+    }
+}
+
+fn draw_focus_dot(brain: &BabyBrain, base_x: f32, base_y: f32, size: f32) {
+    if brain.focus_path.is_empty() {
+        return;
+    }
+
+    let pulse = (get_time() * 1.7).sin() as f32;
+    let dot_size = 6.0 + 4.0 * pulse;
+    let (px, py) = path_to_pos(&brain.focus_path, base_x, base_y, size);
+
+    draw_circle(px, py, dot_size, Color::new(0.0, 1.0, 1.0, 0.9));
+    draw_circle_lines(px, py, dot_size * 1.3, 1.5, Color::new(0.0, 1.0, 1.0, 0.5));
+}
+
+fn draw_library_entries(brain: &BabyBrain, base_x: f32, base_y: f32, size: f32) {
+    for entry in &brain.library {
+        if entry.path.is_empty() {
+            continue;
+        }
+
+        let (px, py) = path_to_pos(&entry.path, base_x, base_y, size);
+
+        if entry.is_fossil {
+            draw_circle(px, py, 3.0, Color::new(0.5, 0.5, 0.5, 0.3));
+        } else {
+            let (r, g, b) = entry.loop_family.color();
+            draw_circle(px, py, 3.5, Color::new(r, g, b, 0.8));
+            draw_circle_lines(px, py, 5.0, 1.0, Color::new(r, g, b, 0.5));
+        }
+
+        // Bloom animation
+        if entry.bloom_alpha > 0.0 {
+            let r1 = entry.bloom_radius * 0.5;
+            let r2 = entry.bloom_radius * 0.8;
+            let r3 = entry.bloom_radius;
+
+            draw_circle_lines(
+                px,
+                py,
+                r1,
+                1.0,
+                Color::new(0.0, 1.0, 0.9, entry.bloom_alpha * 0.9),
+            );
+            draw_circle_lines(
+                px,
+                py,
+                r2,
+                1.0,
+                Color::new(0.0, 1.0, 0.9, entry.bloom_alpha * 0.6),
+            );
+            draw_circle_lines(
+                px,
+                py,
+                r3,
+                1.0,
+                Color::new(0.0, 1.0, 0.9, entry.bloom_alpha * 0.3),
+            );
+        }
+    }
+}
+
+fn draw_pattern_burst(brain: &BabyBrain, base_x: f32, base_y: f32, size: f32) {
+    if brain.burst_alpha <= 0.0 {
+        return;
+    }
+
+    let center_x = base_x + size / 2.0;
+    let center_y = base_y + size / 2.0;
+    let radius = (1.0 - brain.burst_alpha) * size * 0.3;
+
+    draw_circle_lines(
+        center_x,
+        center_y,
+        radius,
+        2.0,
+        Color::new(0.0, 1.0, 1.0, brain.burst_alpha),
+    );
+}
+
+fn draw_draw_canvas(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    injected_path: &[Quadrant],
+    current_stroke: &[(f32, f32)],
+    injection_flash: f32,
+) {
+    // Border
+    draw_rectangle_lines(x, y, w, h, 2.0, WHITE);
+
+    // Center cross
+    let cx = x + w / 2.0;
+    let cy = y + h / 2.0;
+    draw_line(cx, y, cx, y + h, 2.0, Color::new(0.5, 0.5, 0.5, 0.5));
+    draw_line(x, cy, x + w, cy, 2.0, Color::new(0.5, 0.5, 0.5, 0.5));
+
+    // Quadrant labels and colors
+    let quarter_w = w / 2.0;
+    let quarter_h = h / 2.0;
+
+    // TL
+    draw_text("TL", x + 10.0, y + 15.0, 16.0, Color::new(1.0, 0.0, 0.0, 0.6));
+    // TR
+    draw_text(
+        "TR",
+        x + w - 25.0,
+        y + 15.0,
+        16.0,
+        Color::new(0.0, 0.0, 1.0, 0.6),
+    );
+    // BL
+    draw_text(
+        "BL",
+        x + 10.0,
+        y + h - 5.0,
+        16.0,
+        Color::new(1.0, 0.9, 0.2, 0.6),
+    );
+    // BR
+    draw_text(
+        "BR",
+        x + w - 25.0,
+        y + h - 5.0,
+        16.0,
+        Color::new(0.0, 1.0, 0.0, 0.6),
+    );
+
+    // Draw current stroke
+    for i in 0..current_stroke.len() {
+        let (sx, sy) = current_stroke[i];
+
+        // Determine which quadrant
+        let quad_idx = if sx < cx {
+            if sy < cy { 0 } else { 2 }
+        } else {
+            if sy < cy { 1 } else { 3 }
+        };
+
+        let colors = [
+            (1.0, 0.0, 0.0, 0.8),    // TL Red
+            (0.0, 0.0, 1.0, 0.8),    // TR Blue
+            (1.0, 0.9, 0.2, 0.8),    // BL Yellow
+            (0.0, 1.0, 0.0, 0.8),    // BR Green
+        ];
+
+        let (r, g, b, a) = colors[quad_idx];
+        draw_circle(sx, sy, 2.0, Color::new(r, g, b, a));
+
+        if i > 0 {
+            let (prev_x, prev_y) = current_stroke[i - 1];
+            draw_line(prev_x, prev_y, sx, sy, 2.0, Color::new(r, g, b, a * 0.7));
+        }
+    }
+
+    // Injection flash
+    if injection_flash > 0.0 {
+        let flash_alpha = injection_flash * 0.5;
+        draw_rectangle(
+            x,
+            y,
+            w,
+            h,
+            Color::new(0.0, 1.0, 1.0, flash_alpha),
+        );
+        draw_text(
+            "INJECTED",
+            x + w / 2.0 - 40.0,
+            y + h / 2.0,
+            20.0,
+            Color::new(0.0, 1.0, 1.0, injection_flash),
+        );
+    }
+}
+
+fn draw_hud(
+    brain: &BabyBrain,
+    wild_mode: bool,
+    x: f32,
+    y: f32,
+    generation_event_alpha: f32,
+) {
+    let mut line = 0;
+    let line_height = 18.0;
+
+    let gen_str = if let Some(ref name) = brain.child_name {
+        format!("BABY_0 [GEN {}] → {}", brain.generation, name)
+    } else {
+        format!("BABY_0 [GEN {}]", brain.generation)
+    };
+    draw_text(&gen_str, x, y + line as f32 * line_height, 14.0, Color::new(0.0, 1.0, 1.0, 1.0));
+    line += 1;
+
+    let patterns_str = format!("patterns: {}", brain.pattern_cache.len());
+    draw_text(&patterns_str, x, y + line as f32 * line_height, 12.0, WHITE);
+    line += 1;
+
+    let lib_warning = if brain.library.len() >= 10 {
+        " → GEN EVENT"
+    } else {
+        ""
+    };
+    let lib_str = format!("library: {}/10{}", brain.library.len(), lib_warning);
+    let lib_color = if brain.library.len() >= 10 {
+        Color::new(1.0, 0.2, 0.2, 1.0)
+    } else {
+        WHITE
+    };
+    draw_text(&lib_str, x, y + line as f32 * line_height, 12.0, lib_color);
+    line += 1;
+
+    let focus_str = if brain.focus_path.is_empty() {
+        "focus: -".to_string()
+    } else {
+        let labels: Vec<_> = brain
+            .focus_path
+            .iter()
+            .map(|q| q.label())
+            .collect();
+        format!("focus: {}", labels.join(""))
+    };
+    draw_text(&focus_str, x, y + line as f32 * line_height, 12.0, WHITE);
+    line += 1;
+
+    let uptime_secs = brain.uptime as u64;
+    let h = uptime_secs / 3600;
+    let m = (uptime_secs % 3600) / 60;
+    let s = uptime_secs % 60;
+    let uptime_str = format!("uptime: {}h {}m {}s", h, m, s);
+    draw_text(&uptime_str, x, y + line as f32 * line_height, 12.0, WHITE);
+    line += 1;
+
+    let wild_str = if wild_mode { "wild: ON" } else { "wild: OFF" };
+    let wild_color = if wild_mode {
+        Color::new(1.0, 0.5, 0.0, 1.0)
+    } else {
+        WHITE
+    };
+    draw_text(wild_str, x, y + line as f32 * line_height, 12.0, wild_color);
+    line += 1;
+
+    if !brain.focus_path.is_empty() {
+        let lf = infer_loop_family(&brain.focus_path);
+        let (r, g, b) = lf.color();
+        let lf_str = format!("loop: {} ({})", lf.name(), code_hint(&lf));
+        draw_text(&lf_str, x, y + line as f32 * line_height, 11.0, Color::new(r, g, b, 1.0));
+        line += 1;
+    }
+
+    if !brain.library.is_empty() {
+        if let Some(top_entry) = brain.library.last() {
+            let labels: Vec<_> = top_entry
+                .path
+                .iter()
+                .map(|q| q.label())
+                .collect();
+            let top_str = format!("top: {} ({:.2})", labels.join(""), top_entry.confidence);
+            draw_text(&top_str, x, y + line as f32 * line_height, 11.0, YELLOW);
+        }
+    }
+
+    // Generation banner
+    if generation_event_alpha > 0.0 {
+        let banner = format!("GEN {} → {}", brain.generation, brain.child_name.as_ref().unwrap_or(&"?".to_string()));
+        let text_size = 28.0;
+        draw_text(
+            &banner,
+            screen_width() / 2.0 - 100.0,
+            screen_height() / 2.0,
+            text_size,
+            Color::new(0.0, 1.0, 1.0, generation_event_alpha),
+        );
+    }
+}
+
+// ============================================================================
+// BELLSYNTH: Synesthetic sound layer — color IS frequency
+// TL=Red=C4(261Hz) TR=Blue=E4(329Hz) BL=Yellow=G4(392Hz) BR=Green=C5(523Hz)
+// C major chord — quadrants in harmony = full resolution
+// ============================================================================
+
+const SAMPLE_RATE: u32 = 44100;
+
+fn generate_bell_pcm(freq: f32, depth: usize) -> Vec<f32> {
+    // duration scales with depth: deeper = longer sustain
+    let duration = 1.5 + depth as f32 * 0.25; // 1.5s at depth 2, 3.5s at depth 8
+    let samples = (SAMPLE_RATE as f32 * duration) as usize;
+    let decay = 2.5 - depth as f32 * 0.15; // slower decay at deeper depth
+    let decay = decay.max(0.8);
+    
+    (0..samples).map(|i| {
+        let t = i as f32 / SAMPLE_RATE as f32;
+        let env = (-t * decay).exp();
+        
+        // Fundamental + overtones. Depth adds harmonic richness (Fractal-Shaman: self-similar)
+        let f1 = (TAU * freq * t).sin();
+        let f2 = if depth >= 3 { 0.5 * (TAU * freq * 2.0 * t).sin() } else { 0.0 };
+        let f3 = if depth >= 5 { 0.25 * (TAU * freq * 3.0 * t).sin() } else { 0.0 };
+        let f4 = if depth >= 7 { 0.125 * (TAU * freq * 4.0 * t).sin() } else { 0.0 };
+        
+        env * (f1 + f2 + f3 + f4) * 0.2 // 0.2 amplitude to avoid clipping
+    }).collect()
+}
+
+fn quadrant_freq(q: &Quadrant) -> f32 {
+    match q {
+        Quadrant::TopLeft => 261.63,    // C4 — Red
+        Quadrant::TopRight => 329.63,   // E4 — Blue
+        Quadrant::BottomLeft => 392.00, // G4 — Yellow
+        Quadrant::BottomRight => 523.25, // C5 — Green
+    }
+}
+
+// Pre-generate bells for each quadrant at each depth (4 quadrants × 7 depths = 28 bells)
+// Returns: bells[quadrant_idx][depth_idx] where depth_idx = depth - 2 (depth 2..8)
+fn prebake_bells() -> [[Vec<f32>; 7]; 4] {
+    let quads = [Quadrant::TopLeft, Quadrant::TopRight, Quadrant::BottomLeft, Quadrant::BottomRight];
+    [
+        std::array::from_fn(|d| generate_bell_pcm(quadrant_freq(&quads[0]), d + 2)),
+        std::array::from_fn(|d| generate_bell_pcm(quadrant_freq(&quads[1]), d + 2)),
+        std::array::from_fn(|d| generate_bell_pcm(quadrant_freq(&quads[2]), d + 2)),
+        std::array::from_fn(|d| generate_bell_pcm(quadrant_freq(&quads[3]), d + 2)),
+    ]
+}
+
+fn quadrant_idx(q: &Quadrant) -> usize {
+    match q {
+        Quadrant::TopLeft => 0,
+        Quadrant::TopRight => 1,
+        Quadrant::BottomLeft => 2,
+        Quadrant::BottomRight => 3,
+    }
+}
+
+// Rodio source from raw PCM Vec<f32>
+struct PcmSource {
+    data: Arc<Vec<f32>>,
+    pos: usize,
+}
+
+impl PcmSource {
+    fn new(data: Vec<f32>) -> Self {
+        PcmSource { data: Arc::new(data), pos: 0 }
+    }
+}
+
+impl Iterator for PcmSource {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        if self.pos < self.data.len() {
+            let v = self.data[self.pos];
+            self.pos += 1;
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+
+impl rodio::Source for PcmSource {
+    fn current_frame_len(&self) -> Option<usize> { None }
+    fn channels(&self) -> u16 { 1 }
+    fn sample_rate(&self) -> u32 { SAMPLE_RATE }
+    fn total_duration(&self) -> Option<std::time::Duration> { None }
+}
+
+// ============================================================================
+// LACEMESH: Dual spring-connected lace layers with interference physics
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct MeshNode {
+    rest_x: f32, rest_y: f32, cur_x: f32, cur_y: f32, vel_x: f32, vel_y: f32,
+}
+
+#[derive(Clone, Debug)]
+struct LaceMesh {
+    width: usize, height: usize,
+    layer_a: Vec<MeshNode>, layer_b: Vec<MeshNode>,
+    phase_a: f64, phase_b: f64,
+    spring_k: f32, damping: f32,
+    interference_map: Vec<f32>,
+    heat_map: Vec<f32>,
+    apophenic_events: Vec<(f32, f32, f32)>,
+    new_apophenic_quads: Vec<Quadrant>,
+}
+
+impl LaceMesh {
+    fn new(width: usize, height: usize) -> Self {
+        let n = width * height;
+        let mut layer_a = Vec::with_capacity(n);
+        let mut layer_b = Vec::with_capacity(n);
+        for row in 0..height {
+            for col in 0..width {
+                let rx = col as f32 / (width - 1) as f32;
+                let ry = row as f32 / (height - 1) as f32;
+                layer_a.push(MeshNode { rest_x: rx, rest_y: ry, cur_x: rx, cur_y: ry, vel_x: 0.0, vel_y: 0.0 });
+                let ox = rx + 0.5 / (width as f32);
+                let oy = ry + 0.5 / (height as f32);
+                layer_b.push(MeshNode { rest_x: ox.min(1.0), rest_y: oy.min(1.0), cur_x: ox.min(1.0), cur_y: oy.min(1.0), vel_x: 0.0, vel_y: 0.0 });
+            }
+        }
+        LaceMesh { width, height, layer_a, layer_b, phase_a: 0.0, phase_b: 0.0, spring_k: 0.15, damping: 0.92, interference_map: vec![0.0; n], heat_map: vec![0.0; n], apophenic_events: Vec::new(), new_apophenic_quads: Vec::new() }
+    }
+    
+    fn tick(&mut self, dt: f64, wild_mode: bool) {
+        self.new_apophenic_quads.clear();
+        self.phase_a += dt * 0.3;
+        self.phase_b += dt * 0.3 * 1.07;
+        let w = self.width;
+        let h = self.height;
+        let speed = if wild_mode { 3.0 } else { 1.0 };
+        
+        for row in 0..h {
+            for col in 0..w {
+                let idx = row * w + col;
+                let node = &mut self.layer_a[idx];
+                let wave = ((col as f64 * 0.8 + self.phase_a * speed) as f32).sin() * ((row as f64 * 0.6 - self.phase_a * 0.7 * speed) as f32).cos();
+                node.cur_x = node.rest_x + wave * 0.04;
+                node.cur_y = node.rest_y + wave * 0.03;
+            }
+        }
+        
+        for row in 0..h {
+            for col in 0..w {
+                let idx = row * w + col;
+                let node = &mut self.layer_b[idx];
+                let wave = ((col as f64 * 0.8 + self.phase_b * speed) as f32).sin() * ((row as f64 * 0.6 - self.phase_b * 0.7 * speed) as f32).cos();
+                node.cur_x = node.rest_x + wave * 0.04;
+                node.cur_y = node.rest_y + wave * 0.03;
+            }
+        }
+        
+        let mut new_heat = self.heat_map.clone();
+        for i in 0..w * h {
+            let a = &self.layer_a[i]; let b = &self.layer_b[i];
+            let dx = a.cur_x - b.cur_x; let dy = a.cur_y - b.cur_y;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let interference = (1.0 - (dist * 8.0).min(1.0)).max(0.0);
+            self.interference_map[i] = interference;
+            if interference > 0.7 { new_heat[i] = (new_heat[i] + 0.15).min(1.0); } else { new_heat[i] = (new_heat[i] - 0.02).max(0.0); }
+            if new_heat[i] >= 0.85 && self.heat_map[i] < 0.85 {
+                let ax = i % w; let ay = i / w;
+                let px = ax as f32 / w as f32; let py = ay as f32 / h as f32;
+                self.apophenic_events.push((px, py, 1.0));
+                // Track which quadrant fired for sound synthesis
+                let quad = if ay < h/2 && ax < w/2 { Quadrant::TopLeft }
+                    else if ay < h/2 { Quadrant::TopRight }
+                    else if ax < w/2 { Quadrant::BottomLeft }
+                    else { Quadrant::BottomRight };
+                self.new_apophenic_quads.push(quad);
+            }
+        }
+        self.heat_map = new_heat;
+        self.apophenic_events.retain_mut(|e| { e.2 -= 0.008; e.2 > 0.01 });
+    }
+    
+    fn dominant_quadrant(&self) -> Option<Quadrant> {
+        let w = self.width; let h = self.height;
+        let half_w = w / 2; let half_h = h / 2;
+        let mut tl = 0.0f32; let mut tr = 0.0f32; let mut bl = 0.0f32; let mut br = 0.0f32; let mut cnt = 0.0f32;
+        for row in 0..h {
+            for col in 0..w {
+                let v = self.heat_map[row * w + col];
+                if row < half_h && col < half_w { tl += v; } else if row < half_h { tr += v; } else if col < half_w { bl += v; } else { br += v; }
+                cnt += 1.0;
+            }
+        }
+        let max = tl.max(tr).max(bl).max(br);
+        if max < 0.1 { return None; }
+        if max == tl { Some(Quadrant::TopLeft) } else if max == tr { Some(Quadrant::TopRight) } else if max == bl { Some(Quadrant::BottomLeft) } else { Some(Quadrant::BottomRight) }
+    }
+    
+    fn total_interference_energy(&self) -> f32 {
+        self.interference_map.iter().sum::<f32>() / self.interference_map.len() as f32
+    }
+}
+
+// ============================================================================
+// BENCHMARKTRACKER: 7 cognitive metrics session tracking
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct BenchmarkTracker {
+    session_start_secs: u64, total_ticks: u32, hot_zone_hits: u32,
+    prev_focus_path: Vec<Quadrant>, pcs_history: Vec<f32>,
+    spontaneous_promotions: u32, injected_promotions: u32, session_hours: f32,
+    family_counts: [u32; 6], gen_start_secs: u64, gen_velocities: Vec<f64>,
+    mrs_history: Vec<f32>, last_injection_ts: u64, last_srl_ms: u64,
+}
+
+impl BenchmarkTracker {
+    fn new(now: u64) -> Self {
+        BenchmarkTracker {
+            session_start_secs: now, total_ticks: 0, hot_zone_hits: 0,
+            prev_focus_path: Vec::new(), pcs_history: Vec::new(),
+            spontaneous_promotions: 0, injected_promotions: 0, session_hours: 0.0,
+            family_counts: [0u32; 6], gen_start_secs: now, gen_velocities: Vec::new(),
+            mrs_history: Vec::new(), last_injection_ts: 0, last_srl_ms: 0,
+        }
+    }
+    
+    fn lcs_similarity(a: &[Quadrant], b: &[Quadrant]) -> f32 {
+        if a.is_empty() && b.is_empty() { return 1.0; }
+        if a.is_empty() || b.is_empty() { return 0.0; }
+        let max_len = a.len().max(b.len()) as f32;
+        let mut lcs_len = 0;
+        let mut ai = 0; let mut bi = 0;
+        while ai < a.len() && bi < b.len() {
+            if a[ai] == b[bi] { lcs_len += 1; ai += 1; bi += 1; } else if ai < a.len() { ai += 1; } else { bi += 1; }
+        }
+        (lcs_len as f32) / max_len
+    }
+    
+    fn loop_family_entropy(counts: &[u32; 6]) -> f32 {
+        let total: u32 = counts.iter().sum();
+        if total == 0 { return 0.0; }
+        let total_f = total as f32;
+        let mut entropy = 0.0f32;
+        for &count in counts { if count > 0 { let p = count as f32 / total_f; entropy -= p * p.log2(); } }
+        entropy
+    }
+    
+    fn update_pcs(&mut self, current_path: &[Quadrant]) {
+        let pcs = Self::lcs_similarity(&self.prev_focus_path, current_path);
+        self.pcs_history.push(pcs);
+        if self.pcs_history.len() > 20 { self.pcs_history.remove(0); }
+        self.prev_focus_path = current_path.to_vec();
+    }
+    
+    fn update_mrs(&mut self, focus_path: &[Quadrant], mesh: &LaceMesh, _canvas_size: f32) {
+        if focus_path.is_empty() || mesh.width == 0 || mesh.height == 0 {
+            self.mrs_history.push(0.0);
+            if self.mrs_history.len() > 20 { self.mrs_history.remove(0); }
+            return;
+        }
+        let focus_quad = focus_path.last().copied();
+        if focus_quad.is_none() {
+            self.mrs_history.push(0.0);
+            if self.mrs_history.len() > 20 { self.mrs_history.remove(0); }
+            return;
+        }
+        let mesh_hot_quad = mesh.dominant_quadrant();
+        let match_score = if focus_quad == mesh_hot_quad { 1.0f32 } else { 0.0f32 };
+        self.mrs_history.push(match_score);
+        if self.mrs_history.len() > 20 { self.mrs_history.remove(0); }
+    }
+    
+    fn idr(&self) -> f32 { if self.total_ticks == 0 { return 0.0; } self.hot_zone_hits as f32 / self.total_ticks as f32 }
+    fn avg_pcs(&self) -> f32 { if self.pcs_history.is_empty() { return 0.0; } self.pcs_history.iter().sum::<f32>() / self.pcs_history.len() as f32 }
+    fn amr(&self) -> f32 { let hours = self.session_hours.max(0.01); self.spontaneous_promotions as f32 / hours }
+    fn lfe(&self) -> f32 { Self::loop_family_entropy(&self.family_counts) }
+    fn avg_mrs(&self) -> f32 { if self.mrs_history.is_empty() { return 0.0; } self.mrs_history.iter().sum::<f32>() / self.mrs_history.len() as f32 }
+}
+
+fn draw_moire_mesh(mesh: &LaceMesh, cx: f32, cy: f32, cs: f32) {
+    let w = mesh.width; let h = mesh.height;
+    let cw = cs / w as f32; let ch = cs / h as f32;
+    for row in 0..h {
+        for col in 0..w {
+            let interference = mesh.interference_map[row * w + col];
+            let heat = mesh.heat_map[row * w + col];
+            if interference < 0.1 && heat < 0.05 { continue; }
+            let px = cx + col as f32 * cw;
+            let py = cy + row as f32 * ch;
+            let alpha = (interference * 0.18 + heat * 0.12).min(0.35);
+            let r = 0.6 + heat * 0.4;
+            let g = 0.9 - interference * 0.3;
+            let b = 0.3 + interference * 0.4;
+            draw_rectangle(px, py, cw, ch, Color::new(r, g, b, alpha));
+        }
+    }
+    for node in &mesh.layer_a {
+        let px = cx + node.cur_x * cs;
+        let py = cy + node.cur_y * cs;
+        draw_circle(px, py, 1.2, Color::new(1.0, 0.2, 0.2, 0.25));
+    }
+    for node in &mesh.layer_b {
+        let px = cx + node.cur_x * cs;
+        let py = cy + node.cur_y * cs;
+        draw_circle(px, py, 1.2, Color::new(0.2, 0.4, 1.0, 0.25));
+    }
+    for event in &mesh.apophenic_events {
+        let px = cx + event.0 * cs;
+        let py = cy + event.1 * cs;
+        let alpha = event.2;
+        let radius = (1.0 - alpha) * 60.0 + 5.0;
+        draw_circle_lines(px, py, radius, 2.0, Color::new(0.0, 1.0, 0.9, alpha * 0.8));
+        draw_circle_lines(px, py, radius * 0.6, 1.5, Color::new(0.0, 1.0, 0.9, alpha * 0.5));
+    }
+}
+
+fn draw_benchmark_bar(x: f32, y: f32, width: f32, height: f32, value: f32, color: Color) {
+    draw_rectangle(x, y, width, height, Color::new(0.2, 0.2, 0.2, 0.8));
+    let clamped = value.max(0.0).min(1.0);
+    draw_rectangle(x, y, width * clamped, height, color);
+    draw_rectangle_lines(x, y, width, height, 1.0, Color::new(0.6, 0.6, 0.6, 0.6));
+}
+
+fn draw_benchmark_panel(benchmark: &BenchmarkTracker, start_x: f32, start_y: f32) {
+    let line_height = 20.0f32;
+    let bar_width = 120.0f32;
+    let bar_height = 12.0f32;
+    draw_rectangle(start_x - 5.0, start_y - 5.0, 280.0, 160.0, Color::new(0.05, 0.05, 0.05, 0.85));
+    draw_text("[ BENCHMARKS ]", start_x, start_y + 15.0, 18.0, WHITE);
+    let mut y = start_y + 35.0;
+    
+    let idr = benchmark.idr();
+    draw_text(&format!("IDR"), start_x, y, 14.0, WHITE);
+    draw_benchmark_bar(start_x + 50.0, y - 8.0, bar_width, bar_height, idr, Color::new(1.0, 0.8, 0.0, 0.8));
+    draw_text(&format!("{:.0}%", idr * 100.0), start_x + 180.0, y, 12.0, WHITE);
+    y += line_height;
+    
+    let pcs = benchmark.avg_pcs();
+    draw_text(&format!("PCS"), start_x, y, 14.0, WHITE);
+    draw_benchmark_bar(start_x + 50.0, y - 8.0, bar_width, bar_height, pcs, Color::new(0.2, 0.8, 0.2, 0.8));
+    draw_text(&format!("{:.2}", pcs), start_x + 180.0, y, 12.0, WHITE);
+    y += line_height;
+    
+    let amr = benchmark.amr();
+    draw_text(&format!("AMR"), start_x, y, 14.0, WHITE);
+    draw_text(&format!("{:.1}/hr", amr), start_x + 50.0, y, 12.0, Color::new(0.9, 0.5, 0.9, 1.0));
+    y += line_height;
+    
+    let lfe = benchmark.lfe();
+    draw_text(&format!("LFE"), start_x, y, 14.0, WHITE);
+    draw_text(&format!("{:.2} bits", lfe), start_x + 50.0, y, 12.0, Color::new(0.5, 0.9, 1.0, 1.0));
+    y += line_height;
+    
+    let gv_text = if benchmark.gen_velocities.is_empty() { "gen0: —".to_string() } else { format!("gen0: {:.0}s", benchmark.gen_velocities[0]) };
+    draw_text(&format!("GV"), start_x, y, 14.0, WHITE);
+    draw_text(&gv_text, start_x + 50.0, y, 12.0, Color::new(1.0, 0.6, 0.2, 1.0));
+    y += line_height;
+    
+    let mrs = benchmark.avg_mrs();
+    draw_text(&format!("MRS"), start_x, y, 14.0, WHITE);
+    draw_benchmark_bar(start_x + 50.0, y - 8.0, bar_width, bar_height, mrs, Color::new(0.0, 1.0, 0.8, 0.8));
+    draw_text(&format!("{:.2}", mrs), start_x + 180.0, y, 12.0, WHITE);
+    y += line_height;
+    
+    draw_text(&format!("SRL"), start_x, y, 14.0, WHITE);
+    if benchmark.last_srl_ms > 0 {
+        draw_text(&format!("last: {}ms", benchmark.last_srl_ms), start_x + 50.0, y, 12.0, Color::new(0.2, 0.9, 0.2, 1.0));
+    } else {
+        draw_text(&format!("last: —"), start_x + 50.0, y, 12.0, Color::new(0.5, 0.5, 0.5, 0.7));
+    }
+}
+
+#[macroquad::main("Baby0")]
+async fn main() {
+    let brain_path = "brain.json";
+    let mut brain = load_brain(brain_path).unwrap_or_else(BabyBrain::new);
+
+    let mut wild_mode = false;
+    let mut tick_timer = 0.0;
+    let tick_interval = 0.5; // 2Hz
+    let mut injected_path: Vec<Quadrant> = Vec::new();
+    let mut current_stroke: Vec<(f32, f32)> = Vec::new();
+    let mut injection_flash = 0.0;
+    // GEOI state
+    let mut geoi_queue: Vec<Vec<Quadrant>> = Vec::new();
+    let mut geoi_queue_timer: f32 = 0.0;
+    let mut geoi_flash_name: String = String::new();
+    let mut geoi_flash_alpha: f32 = 0.0;
+    let mut geoi_flash_color: (f32, f32, f32) = (0.0, 1.0, 1.0);
+    let mut generation_event_alpha = 0.0;
+    let mut last_noise_grid = vec![vec![0.0; 8]; 8];
+
+    compute_noise_grid(&mut last_noise_grid, 520.0, get_time());
+
+    // LaceMesh and BenchmarkTracker integration
+    let mut mesh = LaceMesh::new(8, 8);
+    
+    // Pre-bake bell tones: 4 quadrants × 7 depths
+    let bells = prebake_bells();
+    
+    // Initialize rodio audio output (keep _stream alive for program duration)
+    let audio_enabled;
+    let stream_handle_opt;
+    match rodio::OutputStream::try_default() {
+        Ok((_stream, handle)) => {
+            // IMPORTANT: _stream must stay alive. Store it.
+            // We use a Box::leak trick to keep it alive for program lifetime.
+            let _ = Box::leak(Box::new(_stream));
+            stream_handle_opt = Some(handle);
+            audio_enabled = true;
+            println!("Audio: OK");
+        }
+        Err(e) => {
+            println!("Audio unavailable: {}. Running silent.", e);
+            stream_handle_opt = None;
+            audio_enabled = false;
+        }
+    }
+    
+    let mut benchmark = BenchmarkTracker::new(current_timestamp());
+    let mut last_frame_time = get_time();
+    let mut last_srl_check = 0u64;
+
+    loop {
+        // Frame timing for mesh tick
+        let now_time = get_time();
+        let dt = now_time - last_frame_time;
+        last_frame_time = now_time;
+
+        // Tick the moiré mesh every frame
+        mesh.tick(dt, wild_mode);
+
+        // Update uptime
+        brain.uptime += get_frame_time() as f64;
+
+        // Play bell tones for new apophenic events
+        if audio_enabled {
+            if let Some(ref handle) = stream_handle_opt {
+                for quad in &mesh.new_apophenic_quads {
+                    let q_idx = quadrant_idx(quad);
+                    // Depth from focus path length (2..8)
+                    let depth = (brain.focus_path.len() + 2).min(8);
+                    let d_idx = (depth - 2).min(6);
+                    let pcm = bells[q_idx][d_idx].clone();
+                    match rodio::Sink::try_new(handle) {
+                        Ok(sink) => {
+                            sink.append(PcmSource::new(pcm));
+                            sink.detach(); // plays in background, auto-drops when done
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+
+        // GEOI queue — inject one path every 200ms, play bell as Baby0 absorbs each
+        if !geoi_queue.is_empty() {
+            geoi_queue_timer -= get_frame_time();
+            if geoi_queue_timer <= 0.0 {
+                let path = geoi_queue.remove(0);
+                // Find dominant quadrant in this path for bell
+                let mut qcounts = [0u32; 4];
+                for q in &path {
+                    qcounts[quadrant_idx(q)] += 1;
+                }
+                let dominant_q_idx = qcounts.iter().enumerate()
+                    .max_by_key(|&(_, c)| c)
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                // Play bell
+                if audio_enabled {
+                    if let Some(ref handle) = stream_handle_opt {
+                        let depth = (path.len() + 2).min(8);
+                        let d_idx = (depth - 2).min(6);
+                        let pcm = bells[dominant_q_idx][d_idx].clone();
+                        if let Ok(sink) = rodio::Sink::try_new(handle) {
+                            sink.append(PcmSource::new(pcm));
+                            sink.detach();
+                        }
+                    }
+                }
+                // Inject into Baby0's brain
+                inject_path(&mut brain, &path);
+                injection_flash = 0.7; // softer flash than manual draw
+                geoi_queue_timer = 0.2; // 200ms to next path
+            }
+        }
+
+        // Fade geoi flash name
+        if geoi_flash_alpha > 0.0 {
+            geoi_flash_alpha = (geoi_flash_alpha - get_frame_time() * 0.4_f32).max(0.0_f32);
+        }
+
+        // Decay animations
+        brain.burst_alpha = (brain.burst_alpha - 0.02).max(0.0);
+        injection_flash = (injection_flash - 0.05_f32).max(0.0_f32);
+        generation_event_alpha = (generation_event_alpha - 0.004_f32).max(0.0_f32);
+
+        // Update bloom animations
+        for entry in &mut brain.library {
+            if entry.bloom_alpha > 0.0 {
+                entry.bloom_alpha -= 0.008;
+                entry.bloom_radius = ((1.0 - entry.bloom_alpha) * 120.0).min(120.0);
+            }
+        }
+
+        // Cognitive tick at 2Hz
+        tick_timer += get_frame_time();
+        if tick_timer >= tick_interval {
+            tick_timer -= tick_interval;
+            cognitive_tick(&mut brain, wild_mode);
+
+            // Couple mesh to brain: hot mesh quadrant biases focus
+            if let Some(hot_quad) = mesh.dominant_quadrant() {
+                if rand::gen_range(0.0f32, 1.0) < 0.3 && brain.focus_path.len() < 6 {
+                    brain.focus_path.push(hot_quad);
+                }
+                brain.energy = (brain.energy + mesh.total_interference_energy() * 0.05).min(1.0);
+            }
+
+            // Update benchmark metrics
+            benchmark.update_pcs(&brain.focus_path);
+            benchmark.update_mrs(&brain.focus_path, &mesh, 520.0f32);
+            benchmark.total_ticks += 1;
+            // Check if focus path lands on hot mesh zone
+            if mesh.total_interference_energy() > 0.4 {
+                benchmark.hot_zone_hits += 1;
+            }
+            // Track session hours
+            let elapsed_secs = now_time as f32;
+            benchmark.session_hours = elapsed_secs / 3600.0;
+
+            // Update visual reward
+            let mut curr_noise_grid = vec![vec![0.0; 8]; 8];
+            compute_noise_grid(&mut curr_noise_grid, 520.0, get_time());
+            brain.visual_reward = visual_reward_delta(&last_noise_grid, &curr_noise_grid);
+            brain.energy = (brain.energy + brain.visual_reward * 0.1).min(1.0);
+            last_noise_grid = curr_noise_grid;
+
+            // Check generation event
+            if check_generation_event(&mut brain) {
+                generation_event_alpha = 1.0;
+            }
+        }
+
+        // Input handling
+        if is_key_pressed(KeyCode::Escape) {
+            save_brain(&brain, brain_path);
+            break;
+        }
+
+        if is_key_pressed(KeyCode::W) {
+            wild_mode = !wild_mode;
+        }
+
+        if is_key_pressed(KeyCode::G) {
+            if let Some(geoi) = load_most_recent_geoi() {
+                let paths: Vec<Vec<Quadrant>> = geoi.hot_paths.iter()
+                    .filter_map(|hp| {
+                        let quads: Vec<Quadrant> = hp.path.iter()
+                            .filter_map(|s| parse_quadrant_str(s))
+                            .collect();
+                        if quads.is_empty() { None } else { Some(quads) }
+                    })
+                    .collect();
+                geoi_flash_name = geoi.source.clone();
+                geoi_flash_color = family_color_from_str(&geoi.dominant_family);
+                geoi_flash_alpha = 1.5; // stays bright for a while then fades
+                geoi_queue = paths;
+                geoi_queue_timer = 0.0; // fire first one immediately
+            }
+        }
+
+        // Draw canvas interaction
+        let draw_canvas_x = 560.0;
+        let draw_canvas_y = 20.0;
+        let draw_canvas_w = 210.0;
+        let draw_canvas_h = 210.0;
+
+        if is_mouse_button_down(MouseButton::Left) {
+            let (mx, my) = mouse_position();
+            if mx >= draw_canvas_x
+                && mx <= draw_canvas_x + draw_canvas_w
+                && my >= draw_canvas_y
+                && my <= draw_canvas_y + draw_canvas_h
+            {
+                current_stroke.push((mx, my));
+
+                let cx = draw_canvas_x + draw_canvas_w / 2.0;
+                let cy = draw_canvas_y + draw_canvas_h / 2.0;
+
+                let quad = if mx < cx {
+                    if my < cy {
+                        Quadrant::TopLeft
+                    } else {
+                        Quadrant::BottomLeft
+                    }
+                } else {
+                    if my < cy {
+                        Quadrant::TopRight
+                    } else {
+                        Quadrant::BottomRight
+                    }
+                };
+
+                if injected_path.is_empty() || injected_path.last() != Some(&quad) {
+                    injected_path.push(quad);
+                }
+            }
+        }
+
+        if is_mouse_button_released(MouseButton::Left) && injected_path.len() >= 2 {
+            inject_path(&mut brain, &injected_path);
+            injection_flash = 1.0;
+            injected_path.clear();
+            current_stroke.clear();
+        }
+
+        // Rendering
+        clear_background(Color::new(0.08, 0.08, 0.08, 1.0));
+
+        // Quadtree canvas
+        let base_x = 20.0;
+        let base_y = 20.0;
+        let canvas_size = 520.0;
+
+        // Draw moiré mesh BEHIND the quadtree (visual substrate)
+        draw_moire_mesh(&mesh, base_x, base_y, canvas_size);
+
+        draw_quadtree(&brain, base_x, base_y, canvas_size);
+        draw_pattern_cache(&brain, base_x, base_y, canvas_size);
+        draw_library_entries(&brain, base_x, base_y, canvas_size);
+        draw_focus_dot(&brain, base_x, base_y, canvas_size);
+        draw_pattern_burst(&brain, base_x, base_y, canvas_size);
+
+        // Draw canvas
+        draw_draw_canvas(
+            draw_canvas_x,
+            draw_canvas_y,
+            draw_canvas_w,
+            draw_canvas_h,
+            &injected_path,
+            &current_stroke,
+            injection_flash,
+        );
+
+        // GEOI absorption flash — "GEOI: {name}" in dominant family color
+        if geoi_flash_alpha > 0.0 {
+            let (fr, fg, fb) = geoi_flash_color;
+            let remaining = geoi_queue.len();
+            let label = if remaining > 0 {
+                format!("GEOI: {} [{} paths left]", geoi_flash_name, remaining)
+            } else {
+                format!("GEOI: {} ✓", geoi_flash_name)
+            };
+            draw_text(
+                &label,
+                562.0,
+                16.0,
+                13.0,
+                Color::new(fr, fg, fb, geoi_flash_alpha.min(1.0)),
+            );
+        }
+
+        draw_text(
+            "DRAW HERE",
+            draw_canvas_x + 50.0,
+            draw_canvas_y + 230.0,
+            14.0,
+            WHITE,
+        );
+
+        // HUD
+        draw_hud(&brain, wild_mode, 560.0, 250.0, generation_event_alpha);
+
+        // Draw benchmark panel
+        draw_benchmark_panel(&benchmark, 560.0, 430.0);
+
+        next_frame().await;
+    }
+}

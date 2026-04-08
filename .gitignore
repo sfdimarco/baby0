@@ -1,0 +1,24 @@
+# Rust build artifacts
+/target/
+
+# Baby0 runtime brain (changes every session — save locally only)
+brain.json
+
+# Build scripts / diagnostic logs from dev process
+*.bat
+*.ps1
+*.log
+*.txt
+build_*.log
+build_out*.txt
+stderr*.txt
+stdout*.txt
+check_*.txt
+debug_*.bat
+full_build.bat
+rebuild.bat
+__build_log.txt
+
+# OS
+.DS_Store
+Thumbs.db
