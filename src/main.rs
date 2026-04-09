@@ -1,4 +1,4 @@
-use macroquad::prelude::*;
+﻿use macroquad::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::f32::consts::TAU;
@@ -91,6 +91,133 @@ struct LibraryEntry {
     bloom_radius: f32,
     is_fossil: bool,
     ts: u64,
+    #[serde(default)]
+    click_count: u32,
+}
+
+// ============================================================================
+// SESSION C CATHEDRAL: Baby0's First Written Language
+// Circle = memory. Position = path_to_pos (unclamped, honest).
+// Radius = confidence. Border = depth. Sparkline = the path traced inside.
+// Birth breathes in. Hover squashes. Click blooms. Siblings hush.
+// Graduation at 5 clicks = permanent gold ring + 1.2x.
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct ProposedCircle {
+    path: Vec<Quadrant>,
+    confidence: f32,
+    loop_family: LoopFamily,
+    depth: usize,
+    center_x: f32,         // TRUE unclamped position — the Rosetta Stone promise
+    center_y: f32,
+    base_radius: f32,      // target radius from confidence + graduation
+    birth_t: f32,          // 0..1 — birth easing completion
+    hover_alpha: f32,      // 0..1 — hover pulse
+    click_flash: f32,      // 0..1 — click ring flash
+    click_count: u32,
+    graduated: bool,
+    sibling_fade: f32,     // 1 = full alpha, <1 = hushed (secondary action)
+    library_idx: usize,
+}
+
+impl ProposedCircle {
+    /// Current rendered radius including birth/hover/graduation scale
+    fn current_radius(&self) -> f32 {
+        let grad_mul = if self.graduated { 1.2 } else { 1.0 };
+        let hover_mul = 1.0 + self.hover_alpha * 0.15;
+        let birth_ease = ease_out_cubic(self.birth_t);
+        self.base_radius * grad_mul * hover_mul * birth_ease
+    }
+
+    fn contains(&self, mx: f32, my: f32) -> bool {
+        let dx = mx - self.center_x;
+        let dy = my - self.center_y;
+        let r = self.current_radius();
+        dx * dx + dy * dy <= r * r
+    }
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    1.0 - inv * inv * inv
+}
+
+// ============================================================================
+// GARDEN LAYER: Touch = Time
+// A touch is a stone in a pond. It happens once but it lingers.
+// If it fits the current mood the pond hums along. If not, the pond bends.
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct Touch {
+    x: f32,
+    y: f32,
+    age: f32,        // 0..1 lifetime (1 = new)
+    resonant: bool,  // true = matches dominant family → gold; false → grey
+    label: String,   // short caption drawn beside it ("cat", "hello.png")
+    hue: (f32, f32, f32),
+}
+
+/// Convert a word/string to a quadtree path.
+/// Each alphabetic character becomes one quadrant: (c - 'a') mod 4 → TL/TR/BL/BR.
+/// Non-alpha characters are skipped. Max depth 8 to stay well-formed.
+fn word_to_path(word: &str) -> Vec<Quadrant> {
+    let mut path: Vec<Quadrant> = Vec::new();
+    for ch in word.chars() {
+        if !ch.is_ascii_alphabetic() {
+            continue;
+        }
+        let idx = (ch.to_ascii_lowercase() as u8 - b'a') % 4;
+        let q = match idx {
+            0 => Quadrant::TopLeft,
+            1 => Quadrant::TopRight,
+            2 => Quadrant::BottomLeft,
+            _ => Quadrant::BottomRight,
+        };
+        path.push(q);
+        if path.len() >= 8 {
+            break;
+        }
+    }
+    path
+}
+
+/// Dominant non-fossil loop family in the library, if any
+fn dominant_library_family(brain: &BabyBrain) -> Option<LoopFamily> {
+    let mut counts = [0u32; 6];
+    for e in &brain.library {
+        if e.is_fossil {
+            continue;
+        }
+        let i = match e.loop_family {
+            LoopFamily::YLoop => 0,
+            LoopFamily::XLoop => 1,
+            LoopFamily::DiagLoop => 2,
+            LoopFamily::ZLoop => 3,
+            LoopFamily::GateOn => 4,
+            LoopFamily::GateOff => 5,
+        };
+        counts[i] += 1;
+    }
+    let (best_i, best_c) = counts
+        .iter()
+        .enumerate()
+        .max_by_key(|&(_, c)| *c)
+        .map(|(i, c)| (i, *c))
+        .unwrap_or((0, 0));
+    if best_c == 0 {
+        return None;
+    }
+    Some(match best_i {
+        0 => LoopFamily::YLoop,
+        1 => LoopFamily::XLoop,
+        2 => LoopFamily::DiagLoop,
+        3 => LoopFamily::ZLoop,
+        4 => LoopFamily::GateOn,
+        _ => LoopFamily::GateOff,
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -383,6 +510,7 @@ fn inject_path(brain: &mut BabyBrain, path: &[Quadrant]) {
             bloom_radius: 0.0,
             is_fossil: false,
             ts: current_timestamp(),
+            click_count: 0,
         };
         brain.library.push(entry);
         brain.last_pattern_ts = current_timestamp();
@@ -443,6 +571,7 @@ fn cognitive_tick(brain: &mut BabyBrain, wild_mode: bool) {
             bloom_radius: 0.0,
             is_fossil: false,
             ts: current_timestamp(),
+            click_count: 0,
         };
         brain.library.push(entry);
         brain.last_pattern_ts = current_timestamp();
@@ -664,9 +793,30 @@ fn draw_focus_dot(brain: &BabyBrain, base_x: f32, base_y: f32, size: f32) {
     draw_circle_lines(px, py, dot_size * 1.3, 1.5, Color::new(0.0, 1.0, 1.0, 0.5));
 }
 
-fn draw_library_entries(brain: &BabyBrain, base_x: f32, base_y: f32, size: f32) {
-    for entry in &brain.library {
+fn draw_library_entries(
+    brain: &BabyBrain,
+    base_x: f32,
+    base_y: f32,
+    size: f32,
+    skip_set: &std::collections::HashSet<usize>,
+) {
+    for (i, entry) in brain.library.iter().enumerate() {
         if entry.path.is_empty() {
+            continue;
+        }
+        // Cathedral: if this entry is being drawn as a ProposedCircle, skip the bare dot.
+        // Fossils are always drawn (they're ghosts, not proposals).
+        if !entry.is_fossil && skip_set.contains(&i) {
+            // But keep drawing bloom animations so clicks still ripple visibly.
+            if entry.bloom_alpha > 0.0 {
+                let (px, py) = path_to_pos(&entry.path, base_x, base_y, size);
+                let r1 = entry.bloom_radius * 0.5;
+                let r2 = entry.bloom_radius * 0.8;
+                let r3 = entry.bloom_radius;
+                draw_circle_lines(px, py, r1, 1.0, Color::new(0.0, 1.0, 0.9, entry.bloom_alpha * 0.9));
+                draw_circle_lines(px, py, r2, 1.0, Color::new(0.0, 1.0, 0.9, entry.bloom_alpha * 0.6));
+                draw_circle_lines(px, py, r3, 1.0, Color::new(0.0, 1.0, 0.9, entry.bloom_alpha * 0.3));
+            }
             continue;
         }
 
@@ -860,6 +1010,21 @@ fn draw_hud(
     };
     draw_text(&lib_str, x, y + line as f32 * line_height, 12.0, lib_color);
     line += 1;
+
+    // Session C: proposal status
+    let active_proposals = brain.library.iter().filter(|e| !e.is_fossil).count().min(8);
+    if brain.library.len() >= 5 {
+        let prop_str = format!("[C] {} proposals active", active_proposals);
+        draw_text(&prop_str, x, y + line as f32 * line_height, 12.0,
+            Color::new(0.0, 1.0, 0.5, 0.9));
+        line += 1;
+    } else {
+        let needed = 5usize.saturating_sub(brain.library.len());
+        let prop_str = format!("[C] {} more to propose", needed);
+        draw_text(&prop_str, x, y + line as f32 * line_height, 12.0,
+            Color::new(0.4, 0.6, 0.4, 0.6));
+        line += 1;
+    }
 
     let focus_str = if brain.focus_path.is_empty() {
         "focus: -".to_string()
@@ -1298,7 +1463,383 @@ fn draw_benchmark_panel(benchmark: &BenchmarkTracker, start_x: f32, start_y: f32
     }
 }
 
-#[macroquad::main("Baby0")]
+// ============================================================================
+// SESSION C CATHEDRAL: UI PROPOSAL LOGIC
+// ============================================================================
+
+/// Regenerate proposals, preserving animation state from existing circles
+/// by matching library_idx. New circles start with birth_t = 0 (fade in).
+fn regenerate_proposals(
+    brain: &BabyBrain,
+    old: &[ProposedCircle],
+    canvas_x: f32,
+    canvas_y: f32,
+    canvas_size: f32,
+) -> Vec<ProposedCircle> {
+    if brain.library.len() < 5 {
+        return Vec::new();
+    }
+
+    // Top 12 non-fossil entries sorted by confidence (desc for selection)
+    let mut entries: Vec<(usize, &LibraryEntry)> = brain
+        .library
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| !e.is_fossil)
+        .collect();
+    entries.sort_by(|a, b| b.1.confidence.partial_cmp(&a.1.confidence).unwrap());
+    entries.truncate(12);
+
+    entries
+        .iter()
+        .map(|(idx, entry)| {
+            let (cx, cy) = path_to_pos(&entry.path, canvas_x, canvas_y, canvas_size);
+            // Base radius: 6..24 from confidence, slightly modulated by depth clarity
+            let base_radius = 6.0 + entry.confidence * 18.0;
+
+            // Preserve state from matching old circle (by library_idx)
+            let preserved = old.iter().find(|c| c.library_idx == *idx);
+            let (birth_t, hover_alpha, click_flash, sibling_fade) = match preserved {
+                Some(c) => (c.birth_t, c.hover_alpha, c.click_flash, c.sibling_fade),
+                None => (0.0, 0.0, 0.0, 1.0), // newborn — will fade in
+            };
+
+            ProposedCircle {
+                path: entry.path.clone(),
+                confidence: entry.confidence,
+                loop_family: entry.loop_family,
+                depth: entry.path.len(),
+                center_x: cx,
+                center_y: cy,
+                base_radius,
+                birth_t,
+                hover_alpha,
+                click_flash,
+                click_count: entry.click_count,
+                graduated: entry.click_count >= 5,
+                sibling_fade,
+                library_idx: *idx,
+            }
+        })
+        .collect()
+}
+
+/// Sparkline: trace the quadrant path as a polyline inside the circle.
+/// Each step halves the bounding square and steps into the chosen quadrant.
+fn sparkline_points(
+    path: &[Quadrant],
+    cx: f32,
+    cy: f32,
+    radius: f32,
+) -> Vec<(f32, f32)> {
+    let mut pts = Vec::with_capacity(path.len() + 1);
+    let mut x = cx - radius;
+    let mut y = cy - radius;
+    let mut s = radius * 2.0;
+    pts.push((cx, cy));
+    for &q in path {
+        let half = s / 2.0;
+        match q {
+            Quadrant::TopLeft => {}
+            Quadrant::TopRight => x += half,
+            Quadrant::BottomLeft => y += half,
+            Quadrant::BottomRight => {
+                x += half;
+                y += half;
+            }
+        }
+        s = half;
+        pts.push((x + s / 2.0, y + s / 2.0));
+    }
+    pts
+}
+
+fn draw_proposed_circles(circles: &[ProposedCircle], t: f64) {
+    if circles.is_empty() {
+        return;
+    }
+
+    // "BABY0 PROPOSES" — softer, smaller, respectful of canvas
+    draw_text(
+        "[ baby0 proposes ]",
+        22.0,
+        14.0,
+        12.0,
+        Color::new(0.0, 1.0, 0.5, 0.55),
+    );
+
+    // Z-order fix: draw LOW confidence first so HIGH confidence sits on top.
+    let mut order: Vec<usize> = (0..circles.len()).collect();
+    order.sort_by(|&a, &b| {
+        circles[a]
+            .confidence
+            .partial_cmp(&circles[b].confidence)
+            .unwrap()
+    });
+
+    for i in order {
+        draw_single_circle(&circles[i], t);
+    }
+
+    // Tooltip pass — draw AFTER all circles so it sits on top.
+    // Only the most-hovered card gets a tooltip.
+    if let Some(hovered_idx) = circles
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.hover_alpha > 0.4)
+        .max_by(|a, b| a.1.hover_alpha.partial_cmp(&b.1.hover_alpha).unwrap())
+        .map(|(i, _)| i)
+    {
+        draw_tooltip(&circles[hovered_idx]);
+    }
+}
+
+fn draw_single_circle(c: &ProposedCircle, t: f64) {
+    let (r, g, b) = c.loop_family.color();
+    let radius = c.current_radius();
+    if radius < 0.5 {
+        return;
+    }
+
+    // Breath pulse — family rhythm at 1.7Hz, offset by position so not synchronized
+    let phase_offset = (c.center_x as f64 * 0.007 + c.center_y as f64 * 0.005) as f64;
+    let breath = ((t * 1.7 + phase_offset).sin() as f32 * 0.08 + 0.92).max(0.0);
+
+    // Birth easing governs alpha too — not just size
+    let birth_alpha = ease_out_cubic(c.birth_t);
+    let hushed = 0.2 + c.sibling_fade * 0.8; // siblings hush to 20% during secondary action
+    let base_alpha = breath * birth_alpha * hushed;
+
+    // Fill (translucent family color)
+    draw_circle(
+        c.center_x,
+        c.center_y,
+        radius,
+        Color::new(r, g, b, base_alpha * 0.28),
+    );
+
+    // Border — thickness encodes depth (shallow=thick, deep=hairline)
+    let border_thickness = (5.0 - c.depth as f32 * 0.55).max(1.0);
+    draw_circle_lines(
+        c.center_x,
+        c.center_y,
+        radius,
+        border_thickness,
+        Color::new(r, g, b, (base_alpha + 0.2).min(1.0)),
+    );
+
+    // Sparkline — only when there's room to read it
+    if radius >= 11.0 && c.depth > 0 {
+        let spark_radius = radius * 0.7;
+        let pts = sparkline_points(&c.path, c.center_x, c.center_y, spark_radius);
+        let spark_alpha = base_alpha * 0.85;
+        for window in pts.windows(2) {
+            let (x1, y1) = window[0];
+            let (x2, y2) = window[1];
+            draw_line(
+                x1,
+                y1,
+                x2,
+                y2,
+                1.2,
+                Color::new(r, g, b, spark_alpha),
+            );
+        }
+        // Path waypoints as tiny dots
+        for (i, &(px, py)) in pts.iter().enumerate() {
+            let fade = (i as f32 / pts.len().max(1) as f32) * 0.5 + 0.5;
+            draw_circle(px, py, 1.1, Color::new(r, g, b, spark_alpha * fade));
+        }
+    }
+
+    // Graduation: permanent gold ring
+    if c.graduated {
+        let gold_breath = ((t * 0.9 + phase_offset).sin() as f32 * 0.15 + 0.85).max(0.0);
+        draw_circle_lines(
+            c.center_x,
+            c.center_y,
+            radius + 3.5,
+            1.5,
+            Color::new(1.0, 0.85, 0.2, base_alpha * gold_breath),
+        );
+    }
+
+    // Click flash — expanding ring, white-hot center
+    if c.click_flash > 0.01 {
+        let flash_r = radius + (1.0 - c.click_flash) * 22.0;
+        draw_circle_lines(
+            c.center_x,
+            c.center_y,
+            flash_r,
+            2.0,
+            Color::new(1.0, 1.0, 1.0, c.click_flash * 0.9),
+        );
+        draw_circle_lines(
+            c.center_x,
+            c.center_y,
+            flash_r * 0.6,
+            1.2,
+            Color::new(1.0, 1.0, 1.0, c.click_flash * 0.6),
+        );
+    }
+}
+
+fn draw_tooltip(c: &ProposedCircle) {
+    let labels: Vec<_> = c.path.iter().map(|q| q.label()).collect();
+    let path_str = labels.join("→");
+    let grad = if c.graduated { " ★" } else { "" };
+    let label = format!(
+        "{} {} · {:.0}% · {}c{}",
+        path_str,
+        c.loop_family.name(),
+        c.confidence * 100.0,
+        c.click_count,
+        grad
+    );
+    // Text metrics approximation
+    let approx_w = label.len() as f32 * 6.5 + 10.0;
+    let tip_x = (c.center_x - approx_w / 2.0).max(22.0).min(520.0 - approx_w);
+    let tip_y = (c.center_y - c.current_radius() - 18.0).max(22.0);
+
+    // Soft background
+    draw_rectangle(
+        tip_x - 4.0,
+        tip_y - 12.0,
+        approx_w,
+        17.0,
+        Color::new(0.05, 0.05, 0.08, 0.85),
+    );
+    let (r, g, b) = c.loop_family.color();
+    draw_rectangle_lines(
+        tip_x - 4.0,
+        tip_y - 12.0,
+        approx_w,
+        17.0,
+        1.0,
+        Color::new(r, g, b, 0.9),
+    );
+    draw_text(&label, tip_x, tip_y, 12.0, Color::new(r, g, b, 1.0));
+}
+
+// ============================================================================
+// STUDIO LAYER 1: Sine Lace — two irrational-ratio sine grids
+// The mathematical substrate. Almost invisible. Breathes slowly.
+// Layer A: vertical grain (white, 1.0x speed)
+// Layer B: horizontal grain (cool blue, 1.07x speed — irrational beat)
+// ============================================================================
+fn draw_sine_lace(t: f64, cx: f32, cy: f32, cs: f32) {
+    use std::f32::consts::PI;
+    let cols = 18usize;
+    let rows = 18usize;
+    let t1 = t as f32;
+    let t2 = t as f32 * 1.07;
+
+    // Layer A — vertical sinusoidal threads
+    for c in 0..=cols {
+        let x_frac = c as f32 / cols as f32;
+        let base_x = cx + x_frac * cs;
+        let mut prev: Option<(f32, f32)> = None;
+        for r in 0..=rows {
+            let y_frac = r as f32 / rows as f32;
+            let wave = (x_frac * 5.0 * PI + t1 * 0.25).sin() * 0.028;
+            let x = base_x + wave * cs * (y_frac * PI).sin();
+            let y = cy + y_frac * cs;
+            if let Some((px, py)) = prev {
+                draw_line(px, py, x, y, 0.8, Color::new(1.0, 1.0, 1.0, 0.038));
+            }
+            prev = Some((x, y));
+        }
+    }
+
+    // Layer B — horizontal sinusoidal threads (irrational phase)
+    for r in 0..=rows {
+        let y_frac = r as f32 / rows as f32;
+        let base_y = cy + y_frac * cs;
+        let mut prev: Option<(f32, f32)> = None;
+        for c in 0..=cols {
+            let x_frac = c as f32 / cols as f32;
+            let wave = (y_frac * 4.3 * PI + t2 * 0.23).sin() * 0.026;
+            let x = cx + x_frac * cs;
+            let y = base_y + wave * cs * (x_frac * PI).sin();
+            if let Some((px, py)) = prev {
+                draw_line(px, py, x, y, 0.8, Color::new(0.65, 0.78, 1.0, 0.032));
+            }
+            prev = Some((x, y));
+        }
+    }
+}
+
+// ============================================================================
+// STUDIO LAYER 3: Constellation — library entries as stable stars
+// Position = path_to_pos (the Rosetta Stone: path → place in space)
+// Size = confidence. Color = loop family. Glow = bloom_alpha.
+// White core for high-confidence stars. Twinkle = gentle sine oscillation.
+// ============================================================================
+fn draw_constellation(brain: &BabyBrain, cx: f32, cy: f32, cs: f32, t: f64) {
+    let t_f = t as f32;
+    let mut entries: Vec<&LibraryEntry> = brain.library.iter()
+        .filter(|e| !e.is_fossil)
+        .collect();
+    entries.sort_by(|a, b| b.confidence.partial_cmp(&a.confidence)
+        .unwrap_or(std::cmp::Ordering::Equal));
+    entries.truncate(90);
+
+    for entry in &entries {
+        let (sx, sy) = path_to_pos(&entry.path, cx, cy, cs);
+        let (r, g, b) = entry.loop_family.color();
+        let confidence = entry.confidence;
+
+        // Outer bloom glow when recently promoted
+        if entry.bloom_alpha > 0.01 {
+            let glow_r = 4.0 + confidence * 6.0 + entry.bloom_alpha * 14.0;
+            draw_circle_lines(sx, sy, glow_r, 1.5,
+                Color::new(r, g, b, entry.bloom_alpha * 0.55));
+            draw_circle_lines(sx, sy, glow_r * 0.55, 1.0,
+                Color::new(1.0, 1.0, 1.0, entry.bloom_alpha * 0.35));
+        }
+
+        // Twinkle — gentle size oscillation unique per star
+        let twinkle = 1.0 + ((t_f * 1.6 + sx * 0.031 + sy * 0.019).sin() * 0.12);
+
+        // Star body
+        let radius = (2.5 + confidence * 5.5) * twinkle;
+        let alpha = 0.38 + confidence * 0.52;
+        draw_circle(sx, sy, radius, Color::new(r, g, b, alpha));
+
+        // White hot core for high-confidence stars
+        if confidence > 0.65 {
+            let core_r = 1.2 + (confidence - 0.65) * 3.5;
+            draw_circle(sx, sy, core_r,
+                Color::new(1.0, 1.0, 1.0, (confidence - 0.65) * 2.5));
+        }
+
+        // Graduation ring for click_count >= 5
+        if entry.click_count >= 5 {
+            draw_circle_lines(sx, sy, radius + 3.0, 1.2,
+                Color::new(1.0, 0.85, 0.2, 0.6));
+        }
+    }
+}
+
+// ============================================================================
+// STUDIO LAYER 2: Ambient warmth — visual_reward drives background color
+// Warm amber = comfortable (high visual_reward, low frustration)
+// Cool blue-gray = exploring (low visual_reward, high frustration)
+// White flash = library promotion (new star born)
+// ============================================================================
+fn studio_background_color(warmth: f32, lib_pulse: f32, heartbeat: f32) -> Color {
+    let warm = warmth * 0.038;
+    let pulse = heartbeat * 0.055;
+    let flash = lib_pulse * 0.10;
+    Color::new(
+        (0.08 + warm * 0.7 + pulse + flash).min(0.28),
+        (0.08 + warm * 0.45 + pulse * 0.75 + flash * 0.8).min(0.22),
+        (0.09 + warm * 0.05 + pulse * 0.25 + flash * 0.6).min(0.18),
+        1.0,
+    )
+}
+
+#[macroquad::main("Baby0 Studio")]
 async fn main() {
     let brain_path = "brain.json";
     let mut brain = load_brain(brain_path).unwrap_or_else(BabyBrain::new);
@@ -1349,6 +1890,35 @@ async fn main() {
     let mut last_frame_time = get_time();
     let mut last_srl_check = 0u64;
 
+    // Session C Cathedral state
+    let mut proposed_circles: Vec<ProposedCircle> = Vec::new();
+    let mut last_library_state: (usize, f32) = (usize::MAX, 0.0); // (len, sum_of_confidence) — regenerate on either change
+    let mut ui_clicks: u32 = 0;
+
+    // ==== Garden Layer state ====
+    // Mute is for YOUR ears, not Baby0's mind. The GEO song continues internally.
+    let mut muted: bool = false;
+    // Text input: press T to focus, type, Enter to commit, Esc to cancel.
+    let mut text_mode: bool = false;
+    let mut text_buffer: String = String::new();
+    // Active touches — ripples that decay over time
+    let mut touches: Vec<Touch> = Vec::new();
+    // Stimulus poll timer (seconds)
+    let mut stim_poll_timer: f32 = 0.0;
+    // Scrolling log of recent stimuli Mook fed the baby
+    let mut stim_log: Vec<String> = Vec::new();
+
+    // Ensure stimuli folders exist next to the exe
+    let _ = fs::create_dir_all("stimuli");
+    let _ = fs::create_dir_all("consumed");
+
+    // ==== Studio Layer state ====
+    let mut ambient_warmth: f32 = 0.0;
+    let mut heartbeat_alpha: f32 = 0.0;
+    let mut library_pulse: f32 = 0.0;
+    let mut prev_visual_reward: f32 = brain.visual_reward;
+    let mut prev_library_len: usize = brain.library.len();
+
     loop {
         // Frame timing for mesh tick
         let now_time = get_time();
@@ -1361,8 +1931,25 @@ async fn main() {
         // Update uptime
         brain.uptime += get_frame_time() as f64;
 
+        // ==== Studio: heartbeat + warmth update ====
+        let vr_delta = brain.visual_reward - prev_visual_reward;
+        if vr_delta > 0.0005 {
+            heartbeat_alpha = (heartbeat_alpha + vr_delta * 6.0).min(0.5);
+        }
+        heartbeat_alpha = (heartbeat_alpha - get_frame_time() * 0.7).max(0.0);
+        if brain.library.len() > prev_library_len {
+            library_pulse = 1.0;
+        }
+        library_pulse = (library_pulse - get_frame_time() * 1.2).max(0.0);
+        let target_warmth = brain.visual_reward * 0.65 + (1.0 - brain.frustration) * 0.35;
+        ambient_warmth += (target_warmth - ambient_warmth) * get_frame_time() * 0.4;
+        prev_visual_reward = brain.visual_reward;
+        prev_library_len = brain.library.len();
+
         // Play bell tones for new apophenic events
-        if audio_enabled {
+        // Mute is Mook-side: rodio stays silent but the loop still runs —
+        // the song is the skin, muting the speaker doesn't numb the skin.
+        if audio_enabled && !muted {
             if let Some(ref handle) = stream_handle_opt {
                 for quad in &mesh.new_apophenic_quads {
                     let q_idx = quadrant_idx(quad);
@@ -1396,7 +1983,7 @@ async fn main() {
                     .map(|(i, _)| i)
                     .unwrap_or(0);
                 // Play bell
-                if audio_enabled {
+                if audio_enabled && !muted {
                     if let Some(ref handle) = stream_handle_opt {
                         let depth = (path.len() + 2).min(8);
                         let d_idx = (depth - 2).min(6);
@@ -1417,6 +2004,33 @@ async fn main() {
         // Fade geoi flash name
         if geoi_flash_alpha > 0.0 {
             geoi_flash_alpha = (geoi_flash_alpha - get_frame_time() * 0.4_f32).max(0.0_f32);
+        }
+
+        // Session C Cathedral: per-frame circle animation
+        // - birth_t eases in (slow-in cubic) — circles are born, not placed
+        // - hover_alpha lerps toward 1 over cards the mouse touches
+        // - click_flash decays (1 -> 0 over ~25 frames)
+        // - sibling_fade lerps back to 1.0 after a secondary-action hush
+        {
+            let (mx, my) = mouse_position();
+            let dt = get_frame_time();
+            for circle in &mut proposed_circles {
+                // Birth — takes ~0.45s to fully bloom
+                circle.birth_t = (circle.birth_t + dt * 2.2).min(1.0);
+                // Hover — only responds when birth has started
+                let is_hovered = circle.birth_t > 0.2 && circle.contains(mx, my);
+                if is_hovered {
+                    circle.hover_alpha = (circle.hover_alpha + dt * 6.0).min(1.0);
+                } else {
+                    circle.hover_alpha = (circle.hover_alpha - dt * 4.5).max(0.0);
+                }
+                // Click flash decays to zero
+                circle.click_flash = (circle.click_flash - dt * 2.5).max(0.0);
+                // Sibling hush eases back to full
+                if circle.sibling_fade < 1.0 {
+                    circle.sibling_fade = (circle.sibling_fade + dt * 1.8).min(1.0);
+                }
+            }
         }
 
         // Decay animations
@@ -1469,16 +2083,221 @@ async fn main() {
             if check_generation_event(&mut brain) {
                 generation_event_alpha = 1.0;
             }
+
+            // Session C Cathedral: regenerate proposals if library shape changed.
+            // Track BOTH len AND summed confidence of non-fossils, so promotions
+            // and fossilizations both trigger a refresh. State is preserved
+            // across regens by library_idx matching.
+            let conf_sum: f32 = brain
+                .library
+                .iter()
+                .filter(|e| !e.is_fossil)
+                .map(|e| e.confidence)
+                .sum();
+            let state_now = (brain.library.len(), conf_sum);
+            if state_now.0 != last_library_state.0
+                || (state_now.1 - last_library_state.1).abs() > 0.001
+            {
+                last_library_state = state_now;
+                proposed_circles = regenerate_proposals(
+                    &brain,
+                    &proposed_circles,
+                    20.0,
+                    20.0,
+                    520.0,
+                );
+            }
         }
 
         // Input handling
+        // Escape: if in text mode, cancel the buffer; otherwise quit.
         if is_key_pressed(KeyCode::Escape) {
-            save_brain(&brain, brain_path);
-            break;
+            if text_mode {
+                text_mode = false;
+                text_buffer.clear();
+            } else {
+                save_brain(&brain, brain_path);
+                break;
+            }
         }
 
-        if is_key_pressed(KeyCode::W) {
-            wild_mode = !wild_mode;
+        // Text-mode input is handled BEFORE W/M/T so typing those letters
+        // into a word doesn't toggle global state.
+        if text_mode {
+            while let Some(ch) = get_char_pressed() {
+                if ch.is_ascii_alphabetic() || ch == ' ' || ch == '-' || ch == '_' {
+                    if text_buffer.len() < 32 {
+                        text_buffer.push(ch);
+                    }
+                }
+            }
+            if is_key_pressed(KeyCode::Backspace) {
+                text_buffer.pop();
+            }
+            if is_key_pressed(KeyCode::Enter) {
+                let word: String = text_buffer.trim().to_string();
+                if !word.is_empty() {
+                    let path = word_to_path(&word);
+                    if !path.is_empty() {
+                        // Inject into brain (soft — as if a gentle caress)
+                        inject_path(&mut brain, &path);
+                        injection_flash = 0.8;
+                        // Resonance test
+                        let dom = dominant_library_family(&brain);
+                        let incoming = infer_loop_family(&path);
+                        let resonant = dom == Some(incoming);
+                        // Ripple at the path position
+                        let (tx, ty) = path_to_pos(&path, 20.0, 20.0, 520.0);
+                        let hue = if resonant {
+                            (1.0, 0.85, 0.2) // gold — pond hums along
+                        } else {
+                            (0.55, 0.65, 0.95) // soft blue — pond bends
+                        };
+                        touches.push(Touch {
+                            x: tx,
+                            y: ty,
+                            age: 1.0,
+                            resonant,
+                            label: word.clone(),
+                            hue,
+                        });
+                        stim_log.insert(0, format!("said \"{}\" → {}", word, if resonant { "hum" } else { "bend" }));
+                        if stim_log.len() > 6 { stim_log.pop(); }
+                        // Play a bell at the last-quadrant of the path
+                        if audio_enabled && !muted {
+                            if let Some(ref handle) = stream_handle_opt {
+                                if let Some(&q) = path.last() {
+                                    let q_idx = quadrant_idx(&q);
+                                    let depth = (path.len() + 2).min(8);
+                                    let d_idx = (depth - 2).min(6);
+                                    let pcm = bells[q_idx][d_idx].clone();
+                                    if let Ok(sink) = rodio::Sink::try_new(handle) {
+                                        sink.append(PcmSource::new(pcm));
+                                        sink.detach();
+                                    }
+                                    // Resonance bonus: a second higher bell when we match
+                                    if resonant {
+                                        let d2 = (d_idx + 2).min(6);
+                                        let pcm2 = bells[q_idx][d2].clone();
+                                        if let Ok(sink2) = rodio::Sink::try_new(handle) {
+                                            sink2.append(PcmSource::new(pcm2));
+                                            sink2.detach();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                text_buffer.clear();
+                text_mode = false;
+            }
+        } else {
+            // Global keys only when not typing
+            if is_key_pressed(KeyCode::W) {
+                wild_mode = !wild_mode;
+            }
+            if is_key_pressed(KeyCode::M) {
+                muted = !muted;
+            }
+            if is_key_pressed(KeyCode::T) {
+                text_mode = true;
+                text_buffer.clear();
+            }
+        }
+
+        // ==== Stimuli folder polling ====
+        // Any file dropped in stimuli/ becomes a touch — filename stem is
+        // converted to a path via word_to_path. File is moved to consumed/
+        // so it fires exactly once.
+        stim_poll_timer += get_frame_time();
+        if stim_poll_timer > 1.0 {
+            stim_poll_timer = 0.0;
+            if let Ok(entries) = fs::read_dir("stimuli") {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if !p.is_file() {
+                        continue;
+                    }
+                    let stem = p
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if stem.is_empty() {
+                        continue;
+                    }
+                    let path_quads = word_to_path(&stem);
+                    if path_quads.is_empty() {
+                        // move to consumed anyway so it doesn't spam
+                        let dest = std::path::Path::new("consumed").join(p.file_name().unwrap());
+                        let _ = fs::rename(&p, &dest);
+                        continue;
+                    }
+                    // Inject + ripple
+                    inject_path(&mut brain, &path_quads);
+                    injection_flash = 0.9;
+                    let dom = dominant_library_family(&brain);
+                    let incoming = infer_loop_family(&path_quads);
+                    let resonant = dom == Some(incoming);
+                    let (tx, ty) = path_to_pos(&path_quads, 20.0, 20.0, 520.0);
+                    let hue = if resonant {
+                        (1.0, 0.85, 0.2)
+                    } else {
+                        (0.55, 0.65, 0.95)
+                    };
+                    let fname = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("stimulus")
+                        .to_string();
+                    touches.push(Touch {
+                        x: tx,
+                        y: ty,
+                        age: 1.0,
+                        resonant,
+                        label: stem.clone(),
+                        hue,
+                    });
+                    stim_log.insert(0, format!("fed \"{}\" → {}", fname, if resonant { "hum" } else { "bend" }));
+                    if stim_log.len() > 6 { stim_log.pop(); }
+                    // Bell
+                    if audio_enabled && !muted {
+                        if let Some(ref handle) = stream_handle_opt {
+                            if let Some(&q) = path_quads.last() {
+                                let q_idx = quadrant_idx(&q);
+                                let depth = (path_quads.len() + 2).min(8);
+                                let d_idx = (depth - 2).min(6);
+                                let pcm = bells[q_idx][d_idx].clone();
+                                if let Ok(sink) = rodio::Sink::try_new(handle) {
+                                    sink.append(PcmSource::new(pcm));
+                                    sink.detach();
+                                }
+                                if resonant {
+                                    let d2 = (d_idx + 2).min(6);
+                                    let pcm2 = bells[q_idx][d2].clone();
+                                    if let Ok(sink2) = rodio::Sink::try_new(handle) {
+                                        sink2.append(PcmSource::new(pcm2));
+                                        sink2.detach();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Move file to consumed/
+                    let dest = std::path::Path::new("consumed").join(p.file_name().unwrap());
+                    let _ = fs::rename(&p, &dest);
+                }
+            }
+        }
+
+        // Age touches — amplitude decays
+        {
+            let df = get_frame_time();
+            for t in touches.iter_mut() {
+                t.age = (t.age - df * 0.35).max(0.0);
+            }
+            touches.retain(|t| t.age > 0.02);
         }
 
         if is_key_pressed(KeyCode::G) {
@@ -1496,6 +2315,84 @@ async fn main() {
                 geoi_flash_alpha = 1.5; // stays bright for a while then fades
                 geoi_queue = paths;
                 geoi_queue_timer = 0.0; // fire first one immediately
+            }
+        }
+
+        // Session C Cathedral: click a proposed circle
+        // Hit test = point-in-circle. Graduation at 5+ clicks. Siblings hush.
+        if is_mouse_button_pressed(MouseButton::Left) {
+            let (mx, my) = mouse_position();
+            // Find topmost hit (highest confidence first — matches draw z-order)
+            let mut order: Vec<usize> = (0..proposed_circles.len()).collect();
+            order.sort_by(|&a, &b| {
+                proposed_circles[b]
+                    .confidence
+                    .partial_cmp(&proposed_circles[a].confidence)
+                    .unwrap()
+            });
+            let clicked = order
+                .into_iter()
+                .find(|&i| proposed_circles[i].contains(mx, my));
+
+            if let Some(i) = clicked {
+                let lib_idx = proposed_circles[i].library_idx;
+                if lib_idx < brain.library.len() {
+                    // Confidence boost + bloom on the underlying library entry
+                    brain.library[lib_idx].confidence =
+                        (brain.library[lib_idx].confidence + 0.1).min(1.0);
+                    brain.library[lib_idx].bloom_alpha = 1.0;
+                    brain.library[lib_idx].bloom_radius = 0.0;
+                    brain.library[lib_idx].click_count += 1;
+                    let new_count = brain.library[lib_idx].click_count;
+                    let just_graduated =
+                        new_count == 5 && !proposed_circles[i].graduated;
+
+                    // Update the clicked circle in place
+                    proposed_circles[i].confidence = brain.library[lib_idx].confidence;
+                    proposed_circles[i].base_radius =
+                        6.0 + proposed_circles[i].confidence * 18.0;
+                    proposed_circles[i].click_flash = 1.0;
+                    proposed_circles[i].click_count = new_count;
+                    proposed_circles[i].graduated = new_count >= 5;
+                    proposed_circles[i].sibling_fade = 1.0; // clicked one stays bright
+
+                    // Secondary action: all other circles hush to 20% alpha
+                    for (j, other) in proposed_circles.iter_mut().enumerate() {
+                        if j != i {
+                            other.sibling_fade = 0.2;
+                        }
+                    }
+
+                    injection_flash = 0.6;
+                    brain.burst_alpha = 0.9;
+                    ui_clicks += 1;
+
+                    // Bell: last quadrant of the path, depth-modulated
+                    if audio_enabled && !muted {
+                        if let Some(ref handle) = stream_handle_opt {
+                            if let Some(&q) = proposed_circles[i].path.last() {
+                                let q_idx = quadrant_idx(&q);
+                                let depth =
+                                    (proposed_circles[i].path.len() + 2).min(8);
+                                let d_idx = (depth - 2).min(6);
+                                let pcm = bells[q_idx][d_idx].clone();
+                                if let Ok(sink) = rodio::Sink::try_new(handle) {
+                                    sink.append(PcmSource::new(pcm));
+                                    sink.detach();
+                                }
+                                // Graduation: play a second higher bell as celebration
+                                if just_graduated {
+                                    let celebration_idx = (d_idx + 2).min(6);
+                                    let pcm2 = bells[q_idx][celebration_idx].clone();
+                                    if let Ok(sink2) = rodio::Sink::try_new(handle) {
+                                        sink2.append(PcmSource::new(pcm2));
+                                        sink2.detach();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1545,21 +2442,62 @@ async fn main() {
         }
 
         // Rendering
-        clear_background(Color::new(0.08, 0.08, 0.08, 1.0));
+        clear_background(studio_background_color(ambient_warmth, library_pulse, heartbeat_alpha));
 
         // Quadtree canvas
         let base_x = 20.0;
         let base_y = 20.0;
         let canvas_size = 520.0;
+        // Studio Layer 1: Sine lace - the mathematical fabric beneath everything
+        draw_sine_lace(get_time(), base_x, base_y, canvas_size);
 
         // Draw moiré mesh BEHIND the quadtree (visual substrate)
         draw_moire_mesh(&mesh, base_x, base_y, canvas_size);
 
         draw_quadtree(&brain, base_x, base_y, canvas_size);
+        // Studio Layer 3: Constellation - library entries as stars in space
+        draw_constellation(&brain, base_x, base_y, canvas_size, get_time());
         draw_pattern_cache(&brain, base_x, base_y, canvas_size);
-        draw_library_entries(&brain, base_x, base_y, canvas_size);
+        // Build skip-set of library indices that are being proposed as circles
+        // — those entries are drawn by the cathedral layer, not as bare dots.
+        let proposed_idx_set: std::collections::HashSet<usize> = proposed_circles
+            .iter()
+            .map(|c| c.library_idx)
+            .collect();
+        draw_library_entries(&brain, base_x, base_y, canvas_size, &proposed_idx_set);
         draw_focus_dot(&brain, base_x, base_y, canvas_size);
         draw_pattern_burst(&brain, base_x, base_y, canvas_size);
+
+        // Session C Cathedral: proposed circles draw ON TOP of the quadtree
+        draw_proposed_circles(&proposed_circles, get_time());
+
+        // ==== Garden: draw touch ripples ====
+        // Each touch is an expanding ring whose brightness fades with age.
+        // Resonant touches get a gold core; dissonant touches a cool core.
+        for t in &touches {
+            let life = t.age; // 1 -> 0
+            let eased = ease_out_cubic(1.0 - life); // 0 -> 1 growth
+            let radius = 8.0 + eased * 55.0;
+            let ring_alpha = life;
+            let core_alpha = life * 0.9;
+            let (r, g, b) = t.hue;
+            // Outer expanding ring
+            draw_circle_lines(t.x, t.y, radius, 2.4, Color::new(r, g, b, ring_alpha));
+            // Second softer halo
+            draw_circle_lines(t.x, t.y, radius * 0.65, 1.4, Color::new(r, g, b, ring_alpha * 0.6));
+            // Solid core dot
+            draw_circle(t.x, t.y, 3.5, Color::new(r, g, b, core_alpha));
+            // Label just above the touch
+            if !t.label.is_empty() {
+                draw_text(
+                    &t.label,
+                    t.x + 8.0,
+                    t.y - 6.0,
+                    13.0,
+                    Color::new(r, g, b, ring_alpha * 0.9),
+                );
+            }
+        }
 
         // Draw canvas
         draw_draw_canvas(
@@ -1603,6 +2541,68 @@ async fn main() {
 
         // Draw benchmark panel
         draw_benchmark_panel(&benchmark, 560.0, 430.0);
+
+        // ==== Garden HUD overlays ====
+        // Mute indicator — top right of canvas
+        if muted {
+            draw_rectangle(480.0, 24.0, 56.0, 18.0, Color::new(0.0, 0.0, 0.0, 0.55));
+            draw_rectangle_lines(480.0, 24.0, 56.0, 18.0, 1.5, Color::new(0.75, 0.8, 0.9, 0.9));
+            draw_text("MUTED", 486.0, 37.0, 13.0, Color::new(0.9, 0.9, 1.0, 1.0));
+            // Soft cyan "song still flowing" tick underneath
+            draw_text("~song flowing~", 478.0, 55.0, 11.0, Color::new(0.5, 0.95, 1.0, 0.8));
+        }
+
+        // Text input bar — appears across the bottom of the canvas when active
+        if text_mode {
+            let bar_x = 20.0;
+            let bar_y = 550.0;
+            let bar_w = 520.0;
+            let bar_h = 34.0;
+            draw_rectangle(bar_x, bar_y, bar_w, bar_h, Color::new(0.05, 0.05, 0.08, 0.9));
+            draw_rectangle_lines(bar_x, bar_y, bar_w, bar_h, 2.0, Color::new(1.0, 0.85, 0.2, 0.95));
+            draw_text("say:", bar_x + 10.0, bar_y + 22.0, 16.0, Color::new(1.0, 0.85, 0.2, 1.0));
+            // Render typed text in Mook-synesthesia-ish colors per letter
+            let mut cx = bar_x + 52.0;
+            for ch in text_buffer.chars() {
+                let (r, g, b) = if ch.is_ascii_alphabetic() {
+                    let idx = (ch.to_ascii_lowercase() as u8 - b'a') % 4;
+                    match idx {
+                        0 => (1.0, 0.3, 0.3),
+                        1 => (0.3, 0.6, 1.0),
+                        2 => (1.0, 0.95, 0.35),
+                        _ => (0.4, 1.0, 0.5),
+                    }
+                } else {
+                    (0.8, 0.8, 0.85)
+                };
+                let s = ch.to_string();
+                draw_text(&s, cx, bar_y + 23.0, 20.0, Color::new(r, g, b, 1.0));
+                cx += 12.0;
+            }
+            // Blinking cursor
+            let blink = ((get_time() * 3.0).sin() + 1.0) * 0.5;
+            draw_rectangle(cx + 1.0, bar_y + 8.0, 2.0, 20.0, Color::new(1.0, 0.85, 0.2, blink as f32));
+            draw_text("[Enter] commit   [Esc] cancel", bar_x + bar_w - 190.0, bar_y + 22.0, 12.0, Color::new(0.7, 0.7, 0.75, 0.8));
+        }
+
+        // Stimulus log — upper-left corner of canvas, small scrolling history
+        if !stim_log.is_empty() {
+            let lx = 24.0;
+            let mut ly = 36.0;
+            for (i, line) in stim_log.iter().enumerate() {
+                let alpha = 1.0 - (i as f32) * 0.15;
+                draw_text(line, lx, ly, 12.0, Color::new(0.9, 0.9, 0.95, alpha.max(0.25)));
+                ly += 14.0;
+            }
+        }
+
+        // Key hints — bottom of canvas (only when text mode is off)
+        if !text_mode {
+            draw_text(
+                "[T] talk    [M] mute    [W] wild    [G] GEOI    drop files into ./stimuli/",
+                20.0, 560.0, 12.0, Color::new(0.55, 0.6, 0.7, 0.85),
+            );
+        }
 
         next_frame().await;
     }
