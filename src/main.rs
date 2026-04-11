@@ -1,4 +1,4 @@
-﻿use macroquad::prelude::*;
+use macroquad::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::f32::consts::TAU;
@@ -981,6 +981,8 @@ fn draw_hud(
     x: f32,
     y: f32,
     generation_event_alpha: f32,
+    rem_active: bool,
+    rem_alpha: f32,
 ) {
     let mut line = 0;
     let line_height = 18.0;
@@ -1064,16 +1066,45 @@ fn draw_hud(
         line += 1;
     }
 
+    // Gato's clearest thought (max confidence library entry)
     if !brain.library.is_empty() {
-        if let Some(top_entry) = brain.library.last() {
-            let labels: Vec<_> = top_entry
-                .path
-                .iter()
-                .map(|q| q.label())
-                .collect();
-            let top_str = format!("top: {} ({:.2})", labels.join(""), top_entry.confidence);
-            draw_text(&top_str, x, y + line as f32 * line_height, 11.0, YELLOW);
+        if let Some(top_entry) = brain.library.iter().max_by(|a, b| a.confidence.partial_cmp(&b.confidence).unwrap()) {
+            let labels: Vec<_> = top_entry.path.iter().map(|q| q.label()).collect();
+            let lf = infer_loop_family(&top_entry.path);
+            let (tr, tg, tb) = lf.color();
+            let top_str = format!("clearest: {} | {} ({:.2})", labels.join(""), lf.name(), top_entry.confidence);
+            draw_text(&top_str, x, y + line as f32 * line_height, 11.0, Color::new(tr, tg, tb, 1.0));
+            line += 1;
         }
+    }
+
+    // New benchmarks: CR, DiagLoop%, FDI
+    let lib_len = brain.library.len() as f32;
+    let cache_len = brain.pattern_cache.len() as f32;
+    let cr = if lib_len > 0.0 { cache_len / lib_len } else { 0.0 };
+    let diag_count = brain.library.iter().filter(|e| matches!(infer_loop_family(&e.path), LoopFamily::DiagLoop)).count();
+    let diag_pct = if lib_len > 0.0 { diag_count as f32 / lib_len * 100.0 } else { 0.0 };
+    let families_present = {
+        let mut seen = std::collections::HashSet::new();
+        for e in &brain.library { seen.insert(infer_loop_family(&e.path).name().to_string()); }
+        seen.len() as f32
+    };
+    let fdi = families_present / 6.0;  // 6 possible families
+    let cr_str = format!("CR: {:.0}:1  DiagLoop: {:.0}%  FDI: {:.0}%", cr, diag_pct, fdi * 100.0);
+    let cr_color = if diag_pct < 10.0 {
+        Color::new(1.0, 0.4, 0.4, 0.9)  // red: DiagLoop underdeveloped
+    } else {
+        Color::new(0.4, 1.0, 0.6, 0.9)  // green: healthy
+    };
+    draw_text(&cr_str, x, y + line as f32 * line_height, 11.0, cr_color);
+    line += 1;
+
+    // REM burst indicator
+    if rem_active {
+        let rem_str = String::from("REM dreaming...");
+        draw_text(&rem_str, x, y + line as f32 * line_height, 13.0,
+            Color::new(0.7, 0.3, 1.0, rem_alpha));
+        line += 1;
     }
 
     // Generation banner
@@ -1919,6 +1950,14 @@ async fn main() {
     let mut prev_visual_reward: f32 = brain.visual_reward;
     let mut prev_library_len: usize = brain.library.len();
 
+    // ==== REM burst state ====
+    const REM_INTERVAL: f64 = 1800.0;  // 30 min between REM cycles
+    const REM_DURATION: f32 = 30.0;    // 30 sec dream phase
+    let mut rem_timer: f64 = 0.0;
+    let mut rem_active: bool = false;
+    let mut rem_elapsed: f32 = 0.0;
+    let mut rem_alpha: f32 = 0.0;
+
     loop {
         // Frame timing for mesh tick
         let now_time = get_time();
@@ -1930,6 +1969,25 @@ async fn main() {
 
         // Update uptime
         brain.uptime += get_frame_time() as f64;
+
+        // ==== REM burst cycle ====
+        rem_timer += get_frame_time() as f64;
+        if !rem_active && rem_timer >= REM_INTERVAL {
+            rem_active = true;
+            rem_elapsed = 0.0;
+            println!("REM burst: gen {} entering dream phase", brain.generation);
+        }
+        if rem_active {
+            rem_elapsed += get_frame_time();
+            brain.visual_reward = (brain.visual_reward + 0.0015).min(1.0);
+            rem_alpha = ((rem_elapsed / REM_DURATION * std::f32::consts::PI).sin()).max(0.0);
+            if rem_elapsed >= REM_DURATION {
+                rem_active = false;
+                rem_elapsed = 0.0;
+                rem_timer = 0.0;
+                rem_alpha = 0.0;
+            }
+        }
 
         // ==== Studio: heartbeat + warmth update ====
         let vr_delta = brain.visual_reward - prev_visual_reward;
@@ -2537,7 +2595,7 @@ async fn main() {
         );
 
         // HUD
-        draw_hud(&brain, wild_mode, 560.0, 250.0, generation_event_alpha);
+        draw_hud(&brain, wild_mode, 560.0, 250.0, generation_event_alpha, rem_active, rem_alpha);
 
         // Draw benchmark panel
         draw_benchmark_panel(&benchmark, 560.0, 430.0);
